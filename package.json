@@ -1,0 +1,17 @@
+{
+  "name": "@cocreate/http",
+  "displayName": "CoCreate HTTP",
+  "version": "1.0.0",
+  "description": "HTTP and HTTPS application servers for CoCreate.",
+  "keywords": ["cocreate", "http", "https", "server", "websocket"],
+  "publishConfig": { "access": "public" },
+  "repository": { "type": "git", "url": "git+https://github.com/CoCreateJS/http.git" },
+  "author": "CoCreate LLC",
+  "license": "AGPL-3.0",
+  "bugs": { "url": "https://github.com/CoCreateJS/http/issues" },
+  "homepage": "https://CoCreateJS.com/docs/http",
+  "type": "module",
+  "main": "./src/index.js",
+  "exports": { ".": "./src/index.js" },
+  "dependencies": { "@cocreate/utils": "^2.0.3" }
+}
