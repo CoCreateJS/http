@@ -1,15 +1,19 @@
 # CoCreate HTTP
 
-`@cocreate/http` creates the native HTTP and HTTPS application servers used by
-CoCreate. The consuming server assigns the returned instances and owns their
-listener lifecycle.
+`@cocreate/http` creates native HTTP and HTTPS servers and registers them by
+port on the returned `server.http` registry. Each numeric property is the native
+Node server instance; the consuming server owns listener startup and shutdown.
 
 ```js
-const { http, https } = await (await import('@cocreate/http')).default.init(server);
-server.http = http;
-server.https = https;
+server.http = await (await import('@cocreate/http')).default.init(server);
+// When CoCreate TCP is disabled:
+server.http[80].listen(80);
+server.http[443].listen(443);
 ```
 
-The module preserves CoCreate request routing, HTTPS redirect behavior, OAuth
-and webhook handling, file delivery, authorization, and CoCreate POST transport.
-The HTTPS redirect uses `server.config.get('ports').https`, defaulting to `443`.
+`server.http.createServer(port, secure)` creates and registers another native
+server without listening. `secure` selects `node:https`; plaintext HTTP
+redirects to the configured HTTPS port. ACME challenges, file requests,
+webhooks and direct CoCreate API transport retain their existing handling.
+Ports come from `server.config.get('ports')`, defaulting to HTTP 80 and HTTPS
+443.

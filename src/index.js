@@ -6,34 +6,54 @@ const hasDestinationExpression = value => (Array.isArray(value) ? value : [value
     .some(item => typeof item === 'string' && item.includes('$'));
 
 /**
- * Creates HTTP and HTTPS application servers for a CoCreate server context.
+ * Creates port-keyed HTTP and HTTPS application servers for a CoCreate server context.
  * @param {object} server - CoCreate server instance.
- * @returns {Promise<{http: import('node:http').Server, https: import('node:https').Server}>}
+ * @returns {Promise<object>} Port-keyed native HTTP and HTTPS servers with a createServer factory.
  * @public
  * @environment server
  */
 async function init(server) {
     const ports = server.config.get('ports') || {};
-    const HTTPS_PORT = Number(ports.https ?? 443);
-    const httpsOptions = server.tls.createHttpsOptions(server);
-    const https = Https.createServer(httpsOptions, (req, res) => handleRequest(server, req, res));
-
-    const http = Http.createServer((req, res) => {
-        const requestUrl = req.url || '/';
-
-        if (requestUrl.startsWith('/.well-known/acme-challenge/')) {
-            return handleRequest(server, req, res);
+    const http = {
+        createServer(port, secure = false) {
+            const serverPort = Number(port);
+            if (!Number.isInteger(serverPort) || serverPort < 0 || serverPort > 65535) {
+                throw new RangeError(`Invalid HTTP server port: ${port}`);
+            }
+            if (http[serverPort]) {
+                if (http[serverPort].secure !== Boolean(secure)) {
+                    throw new Error(`HTTP port ${serverPort} is already registered with a different security mode.`);
+                }
+                return http[serverPort];
+            }
+            const listener = secure
+                ? Https.createServer(server.tls.createHttpsOptions(server), (req, res) => handleRequest(server, req, res))
+                : Http.createServer((req, res) => {
+                    const requestUrl = req.url || '/';
+                    if (requestUrl.startsWith('/.well-known/acme-challenge/')) {
+                        return handleRequest(server, req, res);
+                    }
+                    const rawHost = req.headers.host || 'localhost';
+                    const host = rawHost.split(':')[0];
+                    const httpsPort = Number(ports.https ?? 443);
+                    const portSuffix = httpsPort !== 443 ? `:${httpsPort}` : '';
+                    res.writeHead(301, { Location: `https://${host}${portSuffix}${requestUrl}` });
+                    res.end();
+                });
+            listener.port = serverPort;
+            listener.secure = Boolean(secure);
+            http[serverPort] = listener;
+            if (server.http === http) server.socket?.attach();
+            return listener;
         }
+    };
 
-        const rawHost = req.headers.host || 'localhost';
-        const host = rawHost.split(':')[0];
-        const portSuffix = (HTTPS_PORT && String(HTTPS_PORT) !== '443') ? `:${HTTPS_PORT}` : '';
-
-        res.writeHead(301, { Location: `https://${host}${portSuffix}${requestUrl}` });
-        res.end();
-    });
-
-    return { http, https };
+    const configured = [
+        [Number(ports.http ?? 80), false],
+        [Number(ports.https ?? 443), true]
+    ];
+    for (const [port, secure] of configured) http.createServer(port, secure);
+    return http;
 }
 
 /**
@@ -70,47 +90,22 @@ async function handleRequest(server, req, res) {
             }
         }
 
-        // OAuth protocol paths are reserved and dispatched before user routes.
-        if (server.oauth?.isReservedPath(reqPath)) {
-            const handler = server.oauth.handlerFor(reqPath);
-            if (!handler) return sendJson(res, 404, { error: 'not_found' });
-            await handler(req, res);
-            if (res.writableEnded || res.headersSent) return;
-        }
-
-        // Match registered exact or wildcard routes first.
-        let handler = server.routes.get(reqPath);
-
-        if (!handler) {
-            for (const [routePath, routeHandler] of server.routes.entries()) {
-                if (routePath === '*' || (routePath.endsWith('*') && reqPath.startsWith(routePath.slice(0, -1)))) {
-                    handler = routeHandler;
-                    break;
-                }
-            }
-        }
-
-        if (typeof handler === 'function') {
-            await handler(req, res);
-            if (res.writableEnded || res.headersSent) return;
-        }
-
-        // Webhooks keep their dedicated request contract.
-        if (reqPath.startsWith('/webhooks/')) {
-            return server.api.webhook(req, res);
-        }
-
-        if (req.method === 'POST') {
+        if (reqPath === '/' && req.method === 'POST') {
             return handleTransport(server, req, res);
         }
 
-        if (['PUT', 'PATCH', 'DELETE'].includes(req.method)) {
-            return sendJson(res, 405, {
-                error: 'Use POST with a CoCreate payload object containing an execute operation, such as db.object.read. GET and HEAD requests are handled as files.'
-            }, { Allow: 'GET, HEAD, POST' });
-        }
-
-        return server.files.send(req, res);
+        const url = new URL(rawUrl, `https://${req.headers.host || 'localhost'}`);
+        const rawBody = req.rawBody ?? (req.method === 'GET' || req.method === 'HEAD' ? undefined : await readRequestBody(req));
+        if (rawBody !== undefined) req.rawBody = rawBody;
+        return server.files.send(req, res, {
+            pathname: reqPath,
+            method: req.method,
+            headers: req.headers,
+            query: Object.fromEntries(url.searchParams),
+            searchParams: url.searchParams,
+            payload: req.body ?? req.payload,
+            rawBody
+        });
     } catch (error) {
         console.error('[@cocreate/http] Edge request routing error:', error);
         if (!res.headersSent) {
@@ -118,6 +113,12 @@ async function handleRequest(server, req, res) {
         }
         res.end('Internal Error: Request routing failed');
     }
+}
+
+async function readRequestBody(req) {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    return Buffer.concat(chunks);
 }
 
 async function handleTransport(server, req, res) {
@@ -190,21 +191,25 @@ async function handleTransport(server, req, res) {
             return sendJson(res, 409, { error: 'A request with this UUID is already being handled.' });
         }
 
-        server.responseListeners.set(request.uuid, response => {
-            const failed = response?.success === false || hasErrors(response?.error);
-            sendJson(res, failed ? 400 : 200, response);
-        });
-        responseUuid = request.uuid;
-        res.once('close', () => server.responseListeners.delete(request.uuid));
-
         try {
+            const response = new Promise(resolve => {
+                server.responseListeners.set(request.uuid, result => {
+                    const failed = result?.success === false || hasErrors(result?.error);
+                    sendJson(res, failed ? 400 : 200, result);
+                    resolve(result);
+                });
+            });
+            responseUuid = request.uuid;
+            res.once('close', () => server.responseListeners.delete(request.uuid));
+
             const dispatch = await dispatchPayload(server, request);
             if (!dispatch.emitted && server.responseListeners.has(request.uuid)) {
-                const response = dispatch.result && typeof dispatch.result === 'object'
-                    ? { ...dispatch.result, uuid: request.uuid }
-                    : request;
-                await server.send(response);
+                const result = dispatch.result && typeof dispatch.result === 'object'
+                    ? { ...request, ...dispatch.result, uuid: request.uuid }
+                    : { ...request, ...(dispatch.result === undefined ? {} : { result: dispatch.result }) };
+                await server.send(result);
             }
+            await response;
         } catch (error) {
             if (server.responseListeners.has(request.uuid)) {
                 await server.send({ ...request, success: false, error: error.message });
@@ -233,16 +238,25 @@ function getCookieToken(cookieHeader = '') {
 
 async function dispatchPayload(server, payload) {
     const moduleName = payload.execute.split('.')[0];
-
-    if (moduleName === 'api') return { result: await server.api.send(payload), emitted: false };
-    if (moduleName === 'db') {
-        return { result: await server.db.execute(payload), emitted: false };
+    if (payload.execute === 'crdt' || payload.execute === 'cursor') {
+        await server.send(payload);
+        return { result: undefined, emitted: false };
     }
-    if (moduleName === 'workflow') {
-        return { result: await server.workflow.execute(payload), emitted: false };
+    const module = server[moduleName];
+    if (typeof module?.execute === 'function') {
+        const result = moduleName === 'agent'
+            ? await module.execute(payload)
+            : await module.execute(payload, { send: false });
+        return { result, emitted: false };
+    }
+    if (typeof module?.send === 'function') {
+        return { result: await module.send(payload), emitted: false };
+    }
+    if (typeof module === 'function') {
+        return { result: await module(payload, {}), emitted: false };
     }
 
-    if (!server.emit(payload.execute, payload)) {
+    if (typeof server.emit !== 'function' || !server.emit(payload.execute, payload)) {
         throw Object.assign(new Error(`No handler is registered for '${payload.execute}'.`), { code: 'HTTP_HANDLER_NOT_FOUND' });
     }
     return { emitted: true };
