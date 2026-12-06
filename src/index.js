@@ -1,5 +1,9 @@
 import Http from 'node:http';
 import Https from 'node:https';
+import { Readable } from 'node:stream';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { uuid } from '@cocreate/utils';
 
 const hasDestinationExpression = value => (Array.isArray(value) ? value : [value])
@@ -27,7 +31,10 @@ async function init(server) {
                 return http[serverPort];
             }
             const listener = secure
-                ? Https.createServer(server.tls.createHttpsOptions(server), (req, res) => handleRequest(server, req, res))
+                ? Https.createServer(server.tls.createHttpsOptions(server), (req, res) => {
+                    if (server.quic?.[serverPort]?.listening) res.setHeader('Alt-Svc', `h3=":${serverPort}"; ma=86400`);
+                    return handleRequest(server, req, res);
+                })
                 : Http.createServer((req, res) => {
                     const requestUrl = req.url || '/';
                     if (requestUrl.startsWith('/.well-known/acme-challenge/')) {
@@ -53,7 +60,126 @@ async function init(server) {
         [Number(ports.https ?? 443), true]
     ];
     for (const [port, secure] of configured) http.createServer(port, secure);
+    if (server.quic?.createServer && server.config.get('http3.enabled') !== false) {
+        const port = Number(ports.https ?? 443);
+        const config = server.config.get('http3') || {};
+        try {
+            const certFiles = await resolveHttp3Certificate(server, config);
+            // The QUIC provider owns the bound UDP socket. Register CoCreate's
+            // UDP socket for port-aware discovery, but leave it unbound.
+            server.udp?.createServer?.(port);
+            const listener = server.quic.createServer(port, certFiles);
+            listener.handle({ stream: request => handleHttp3Request(server, request) });
+        } catch (error) {
+            console.error('[@cocreate/http] HTTP/3 listener is unavailable:', error.message);
+        }
+    }
     return http;
+}
+
+async function resolveHttp3Certificate(server, config) {
+    if (config.certificateFile && config.privateKeyFile) {
+        const { enabled: _enabled, host: _host, ...settings } = config;
+        return settings;
+    }
+    const host = config.host || server.host;
+    if (!host || typeof server.tls?.checkCertificate !== 'function') {
+        throw new Error('HTTP/3 requires certificateFile/privateKeyFile or a host with CoCreate TLS certificate management.');
+    }
+    const credentials = await server.tls.checkCertificate(host, server.organizationId);
+    if (!credentials?.valid || !credentials.cert || !credentials.key)
+        throw new Error(`No valid TLS certificate is available for HTTP/3 host ${host}.`);
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'cocreate-http3-'));
+    const certificateFile = path.join(directory, 'fullchain.pem');
+    const privateKeyFile = path.join(directory, 'private-key.pem');
+    await Promise.all([
+        fs.writeFile(certificateFile, credentials.cert, { mode: 0o600 }),
+        fs.writeFile(privateKeyFile, credentials.key, { mode: 0o600 })
+    ]);
+    const cleanup = () => fs.rm(directory, { recursive: true, force: true });
+    (server.shutdownHandlers ??= new Set()).add(cleanup);
+    const { enabled: _enabled, host: _host, ...settings } = config;
+    return { ...settings, certificateFile, privateKeyFile };
+}
+
+export function handleHttp3Request(server, request) {
+    let controller;
+    let responseStarted = false;
+    let responseEnded = false;
+    let status = 200;
+    const headers = new Headers();
+    let resolveResponse;
+    const response = new Promise(resolve => { resolveResponse = resolve; });
+    const closeHandlers = new Set();
+    const body = new ReadableStream({
+        start(value) { controller = value; },
+        cancel() { responseEnded = true; notifyClose(); }
+    });
+    const res = {
+        headersSent: false,
+        writableEnded: false,
+        once(event, callback) { if (event === 'close') closeHandlers.add(callback); return this; },
+        setHeader(name, value) { headers.set(name, Array.isArray(value) ? value.join(', ') : String(value)); return this; },
+        getHeader(name) { return headers.get(name); },
+        writeHead(code, values = {}) {
+            status = Number(code) || 200;
+            for (const [name, value] of Object.entries(values || {})) this.setHeader(name, value);
+            startResponse();
+            return this;
+        },
+        write(chunk) {
+            startResponse();
+            if (!responseEnded && chunk !== undefined) controller.enqueue(Buffer.from(chunk));
+            return !responseEnded;
+        },
+        end(chunk) {
+            if (chunk !== undefined) this.write(chunk);
+            startResponse();
+            if (!responseEnded) {
+                responseEnded = true;
+                this.writableEnded = true;
+                if (controller) controller.close();
+                notifyClose();
+            }
+            return this;
+        }
+    };
+    function notifyClose() {
+        for (const callback of closeHandlers) callback();
+        closeHandlers.clear();
+    }
+    function startResponse() {
+        if (responseStarted) return;
+        responseStarted = true;
+        res.headersSent = true;
+        const noBody = status === 204 || status === 304 || status === 101;
+        resolveResponse(new Response(noBody ? null : body, { status: noBody ? (status === 101 ? 200 : status) : status, headers }));
+        if (noBody && !responseEnded) { responseEnded = true; res.writableEnded = true; }
+    }
+
+    const url = new URL(request.url);
+    const requestHeaders = Object.fromEntries(request.headers);
+    requestHeaders.host ??= url.host;
+    const req = {
+        url: `${url.pathname}${url.search}`,
+        method: request.method,
+        headers: requestHeaders,
+        socket: { encrypted: true },
+        async *[Symbol.asyncIterator]() {
+            if (request.body) yield* Readable.fromWeb(request.body);
+        }
+    };
+    request.signal?.addEventListener('abort', () => {
+        responseEnded = true;
+        res.writableEnded = true;
+        try { controller?.error(request.signal.reason); } catch {}
+        notifyClose();
+    }, { once: true });
+    void handleRequest(server, req, res).catch(error => {
+        if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'text/plain' });
+        res.end(error.message);
+    }).finally(() => { if (!res.writableEnded) res.end(); });
+    return response;
 }
 
 /**
