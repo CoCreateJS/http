@@ -1,6 +1,6 @@
 # CoCreate HTTP
 
-`@cocreate/http` creates native HTTP and HTTPS servers and registers them by
+`@cocreate/http` creates native HTTP and secure HTTP/2 servers and registers them by
 port on the returned `server.http` registry. Each numeric property is the native
 Node server instance; the consuming server owns listener startup and shutdown.
 
@@ -12,8 +12,9 @@ server.http[443].listen(443);
 ```
 
 `server.http.createServer(port, secure)` creates and registers another native
-server without listening. `secure` selects `node:https`; plaintext HTTP
-redirects to the configured HTTPS port. ACME challenges, file requests,
+server without listening. `secure` selects HTTP/2 with HTTP/1.1 compatibility;
+plaintext HTTP redirects to the configured HTTPS port. Secure listeners enable
+HTTP/1.1 WebSocket upgrades alongside HTTP/2 requests. ACME challenges, file requests,
 webhooks and direct CoCreate API transport retain their existing handling.
 Ports come from `server.config.get('ports')`, defaulting to HTTP 80 and HTTPS
 443.

@@ -1,5 +1,5 @@
 import Http from 'node:http';
-import Https from 'node:https';
+import { createSecureServer } from 'node:http2';
 import { Readable } from 'node:stream';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -8,6 +8,56 @@ import { uuid } from '@cocreate/utils';
 
 const hasDestinationExpression = value => (Array.isArray(value) ? value : [value])
     .some(item => typeof item === 'string' && item.includes('$'));
+const http2ForbiddenHeaders = new Set([
+    'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te'
+]);
+
+function filterHttp2Headers(headers) {
+    if (!headers || typeof headers !== 'object') return headers;
+    const entries = headers instanceof Map ? [...headers] : Object.entries(headers);
+    const filtered = entries.filter(([name]) => !http2ForbiddenHeaders.has(String(name).toLowerCase()));
+    return headers instanceof Map ? new Map(filtered) : Object.fromEntries(filtered);
+}
+
+function adaptHttp2Request(req, res) {
+    const authority = req.authority || req.headers[':authority'];
+    if (authority && !req.headers.host) req.headers.host = authority;
+
+    const setHeader = res.setHeader;
+    res.setHeader = function (name, value) {
+        if (http2ForbiddenHeaders.has(String(name).toLowerCase())) return this;
+        return setHeader.call(this, name, value);
+    };
+    if (typeof res.appendHeader === 'function') {
+        const appendHeader = res.appendHeader;
+        res.appendHeader = function (name, value) {
+            if (http2ForbiddenHeaders.has(String(name).toLowerCase())) return this;
+            return appendHeader.call(this, name, value);
+        };
+    }
+
+    const writeHead = res.writeHead;
+    res.writeHead = function (statusCode, statusMessage, headers) {
+        let hasSeparateHeaders = headers !== undefined;
+        if (!hasSeparateHeaders && statusMessage && typeof statusMessage === 'object') {
+            headers = statusMessage;
+            hasSeparateHeaders = true;
+            statusMessage = undefined;
+        }
+        for (const name of res.getHeaderNames?.() || []) {
+            if (http2ForbiddenHeaders.has(String(name).toLowerCase())) res.removeHeader(name);
+        }
+        if (hasSeparateHeaders) headers = filterHttp2Headers(headers);
+        if (hasSeparateHeaders) {
+            return statusMessage === undefined
+                ? writeHead.call(this, statusCode, headers)
+                : writeHead.call(this, statusCode, statusMessage, headers);
+        }
+        return statusMessage === undefined
+            ? writeHead.call(this, statusCode)
+            : writeHead.call(this, statusCode, statusMessage);
+    };
+}
 
 /**
  * Creates port-keyed HTTP and HTTPS application servers for a CoCreate server context.
@@ -31,7 +81,11 @@ async function init(server) {
                 return http[serverPort];
             }
             const listener = secure
-                ? Https.createServer(server.tls.createHttpsOptions(server), (req, res) => {
+                ? createSecureServer({
+                    ...server.tls.createHttpsOptions(server),
+                    allowHTTP1: true
+                }, (req, res) => {
+                    if (req.httpVersionMajor === 2) adaptHttp2Request(req, res);
                     if (server.quic?.[serverPort]?.listening) res.setHeader('Alt-Svc', `h3=":${serverPort}"; ma=86400`);
                     return handleRequest(server, req, res);
                 })
