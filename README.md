@@ -32,3 +32,8 @@ The selected HTTP/3 backend currently accepts one certificate per listener.
 HTTP obtains it through CoCreate TLS for `http3.host` or `server.host`, or uses
 configured `certificateFile` and `privateKeyFile` paths. Per-organization SNI
 certificate selection is not available through this backend yet.
+
+## Development
+
+Run `npm test` for the module tests and `npm run build` to create the Node.js
+bundle.
