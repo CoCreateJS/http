@@ -21,18 +21,27 @@ Ports come from `server.config.get('ports')`, defaulting to HTTP 80 and HTTPS
 
 ## HTTP/3
 
-When `server.quic` is available, HTTP initializes an HTTP/3 listener at the
-configured HTTPS port (default 443), adapts its Fetch-style request stream to
-the existing file and CoCreate transport handlers, and sets `Alt-Svc` on
-HTTPS responses while the QUIC listener is active. HTTP/3 can be disabled with
-`http3.enabled: false`. Set `http3.address` and provider options through the
-same config object. The QUIC provider owns the bound UDP socket; HTTP creates
-the corresponding `server.udp[port]` registration without binding it.
+HTTP/3 is opt-in through `http3.enabled: true`. When the optional native
+`node:quic` API is available, HTTP adapts its request headers and stream body to
+the same authorization, file routing, CoCreate transport, and response
+handling used by HTTP/1.1 and HTTP/2. Native QUIC owns its UDP socket, so HTTP
+does not bind a CoCreate UDP socket for it. TCP and UDP listeners can share the
+configured HTTPS port number.
 
-The selected HTTP/3 backend currently accepts one certificate per listener.
-HTTP obtains it through CoCreate TLS for `http3.host` or `server.host`, or uses
-configured `certificateFile` and `privateKeyFile` paths. Per-organization SNI
-certificate selection is not available through this backend yet.
+Node.js must be built with QUIC and started with `--experimental-quic`. If the
+runtime lacks that feature or the activation flag, HTTP/1.1 and HTTP/2 continue
+normally, HTTP/3 is not initialized, and responses do not advertise it. An
+HTTP/3 listener failure is logged without stopping the TCP listeners.
+
+Certificates are retrieved from CoCreate TLS and passed to Node in memory.
+Configure `http3.host` for a single host or `http3.hosts` as a map from SNI
+hostname to organization UUID. Node's native endpoint supports SNI context
+updates for new connections after certificate renewal.
+
+Node implements HTTP/3 framing and QPACK. CoCreate handles application
+semantics. Node does not implement server push or higher-level routing, and its
+extended CONNECT setting does not provide a WebSocket/WebTransport adapter;
+the existing WebSocket upgrade path remains on TCP.
 
 ## Development
 

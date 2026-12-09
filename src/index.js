@@ -1,9 +1,8 @@
 import Http from 'node:http';
 import { createSecureServer } from 'node:http2';
-import { Readable } from 'node:stream';
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
+import { Writable } from 'node:stream';
+import { finished } from 'node:stream/promises';
+import { createPrivateKey } from 'node:crypto';
 import { uuid } from '@cocreate/utils';
 
 const hasDestinationExpression = value => (Array.isArray(value) ? value : [value])
@@ -86,7 +85,12 @@ async function init(server) {
                     allowHTTP1: true
                 }, (req, res) => {
                     if (req.httpVersionMajor === 2) adaptHttp2Request(req, res);
-                    if (server.quic?.[serverPort]?.listening) res.setHeader('Alt-Svc', `h3=":${serverPort}"; ma=86400`);
+                    if (server.quic?.[serverPort]?.listening) {
+                        const quicPort = server.quic[serverPort].port ?? serverPort;
+                        res.setHeader('Alt-Svc', `h3=":${quicPort}"; ma=86400`);
+                    } else {
+                        res.setHeader('Alt-Svc', 'clear');
+                    }
                     return handleRequest(server, req, res);
                 })
                 : Http.createServer((req, res) => {
@@ -114,16 +118,18 @@ async function init(server) {
         [Number(ports.https ?? 443), true]
     ];
     for (const [port, secure] of configured) http.createServer(port, secure);
-    if (server.quic?.createServer && server.config.get('http3.enabled') !== false) {
+    const http3Config = server.config.get('http3') || {};
+    const http3Enabled = http3Config.enabled === true || server.config.get('http3.enabled') === true;
+    if (http3Enabled && server.quic?.available === true && server.quic?.createServer) {
         const port = Number(ports.https ?? 443);
-        const config = server.config.get('http3') || {};
         try {
-            const certFiles = await resolveHttp3Certificate(server, config);
-            // The QUIC provider owns the bound UDP socket. Register CoCreate's
-            // UDP socket for port-aware discovery, but leave it unbound.
-            server.udp?.createServer?.(port);
-            const listener = server.quic.createServer(port, certFiles);
-            listener.handle({ stream: request => handleHttp3Request(server, request) });
+            const { sni, identities } = await resolveHttp3Identities(server, http3Config, port);
+            const { enabled: _enabled, hosts: _hosts, host: _host, ...options } = http3Config;
+            const listener = server.quic.createServer(port, { ...options, sni });
+            listener.handle({ onheaders: function onheaders(headers) {
+                return handleHttp3Request(server, this, headers);
+            } });
+            installCertificateRenewalHook(server, identities);
         } catch (error) {
             console.error('[@cocreate/http] HTTP/3 listener is unavailable:', error.message);
         }
@@ -131,109 +137,238 @@ async function init(server) {
     return http;
 }
 
-async function resolveHttp3Certificate(server, config) {
-    if (config.certificateFile && config.privateKeyFile) {
-        const { enabled: _enabled, host: _host, ...settings } = config;
-        return settings;
+const http3ForbiddenHeaders = new Set([
+    'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te'
+]);
+
+function normalizeHttp3Hosts(config, server) {
+    const hosts = config.hosts;
+    if (Array.isArray(hosts)) {
+        return hosts.map(entry => typeof entry === 'string'
+            ? { host: entry, organizationId: server.organizationId }
+            : { ...entry, host: entry.host || entry.domain });
+    }
+    if (hosts && typeof hosts === 'object') {
+        return Object.entries(hosts).map(([host, value]) => ({
+            host,
+            ...(typeof value === 'string' ? { organizationId: value } : value)
+        }));
     }
     const host = config.host || server.host;
-    if (!host || typeof server.tls?.checkCertificate !== 'function') {
-        throw new Error('HTTP/3 requires certificateFile/privateKeyFile or a host with CoCreate TLS certificate management.');
-    }
-    const credentials = await server.tls.checkCertificate(host, server.organizationId);
-    if (!credentials?.valid || !credentials.cert || !credentials.key)
-        throw new Error(`No valid TLS certificate is available for HTTP/3 host ${host}.`);
-    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'cocreate-http3-'));
-    const certificateFile = path.join(directory, 'fullchain.pem');
-    const privateKeyFile = path.join(directory, 'private-key.pem');
-    await Promise.all([
-        fs.writeFile(certificateFile, credentials.cert, { mode: 0o600 }),
-        fs.writeFile(privateKeyFile, credentials.key, { mode: 0o600 })
-    ]);
-    const cleanup = () => fs.rm(directory, { recursive: true, force: true });
-    (server.shutdownHandlers ??= new Set()).add(cleanup);
-    const { enabled: _enabled, host: _host, ...settings } = config;
-    return { ...settings, certificateFile, privateKeyFile };
+    return host ? [{ host, organizationId: server.organizationId }] : [];
 }
 
-export function handleHttp3Request(server, request) {
-    let controller;
-    let responseStarted = false;
-    let responseEnded = false;
-    let status = 200;
-    const headers = new Headers();
-    let resolveResponse;
-    const response = new Promise(resolve => { resolveResponse = resolve; });
-    const closeHandlers = new Set();
-    const body = new ReadableStream({
-        start(value) { controller = value; },
-        cancel() { responseEnded = true; notifyClose(); }
-    });
-    const res = {
-        headersSent: false,
-        writableEnded: false,
-        once(event, callback) { if (event === 'close') closeHandlers.add(callback); return this; },
-        setHeader(name, value) { headers.set(name, Array.isArray(value) ? value.join(', ') : String(value)); return this; },
-        getHeader(name) { return headers.get(name); },
-        writeHead(code, values = {}) {
-            status = Number(code) || 200;
-            for (const [name, value] of Object.entries(values || {})) this.setHeader(name, value);
-            startResponse();
-            return this;
-        },
-        write(chunk) {
-            startResponse();
-            if (!responseEnded && chunk !== undefined) controller.enqueue(Buffer.from(chunk));
-            return !responseEnded;
-        },
-        end(chunk) {
-            if (chunk !== undefined) this.write(chunk);
-            startResponse();
-            if (!responseEnded) {
-                responseEnded = true;
-                this.writableEnded = true;
-                if (controller) controller.close();
-                notifyClose();
-            }
-            return this;
-        }
-    };
-    function notifyClose() {
-        for (const callback of closeHandlers) callback();
-        closeHandlers.clear();
+function normalizeSniHost(host) {
+    const value = String(host || '').trim().toLowerCase();
+    return value.startsWith('[') && value.includes(']:')
+        ? value.slice(1, value.indexOf(']:'))
+        : value.replace(/:\d+$/, '');
+}
+
+async function resolveHttp3Identity(server, host, organizationId) {
+    if (typeof server.tls?.checkCertificate !== 'function') {
+        throw new Error('CoCreate TLS certificate management is unavailable.');
     }
-    function startResponse() {
-        if (responseStarted) return;
-        responseStarted = true;
-        res.headersSent = true;
-        const noBody = status === 204 || status === 304 || status === 101;
-        resolveResponse(new Response(noBody ? null : body, { status: noBody ? (status === 101 ? 200 : status) : status, headers }));
-        if (noBody && !responseEnded) { responseEnded = true; res.writableEnded = true; }
+    let orgId = organizationId || server.organizationId;
+    if (!orgId && typeof server.db?.getOrganization === 'function') {
+        const organization = await server.db.getOrganization({ host });
+        orgId = organization?.uuid;
+    }
+    const credentials = await server.tls.checkCertificate(host, orgId);
+    if (!credentials?.valid || !credentials.cert || !credentials.key) {
+        throw new Error(`No valid CoCreate TLS certificate is available for HTTP/3 host ${host}.`);
+    }
+    return {
+        key: createPrivateKey(credentials.key),
+        cert: Buffer.from(credentials.cert),
+        organizationId: orgId
+    };
+}
+
+async function resolveHttp3Identities(server, config, port) {
+    const hosts = normalizeHttp3Hosts(config, server);
+    if (!hosts.length) throw new Error('Set http3.host or http3.hosts before enabling HTTP/3.');
+    const sni = {};
+    const identities = new Map();
+    for (const entry of hosts) {
+        const host = normalizeSniHost(entry.host);
+        if (!host || host === '*' && !entry.certificateHost) {
+            throw new Error('Each HTTP/3 host entry must name a certificate host.');
+        }
+        const certificateHost = entry.certificateHost || host;
+        const identity = await resolveHttp3Identity(server, certificateHost, entry.organizationId);
+        sni[host] = {
+            keys: [identity.key],
+            certs: [identity.cert],
+            port: Number(entry.port ?? port),
+            authoritative: entry.authoritative !== false
+        };
+        identities.set(host, { ...identity, certificateHost });
+    }
+    return { sni, identities };
+}
+
+function installCertificateRenewalHook(server, identities) {
+    const ingress = server.ingress ??= {};
+    const previous = ingress.createServer;
+    const createServer = domain => {
+        const result = previous?.call(ingress, domain);
+        const host = normalizeSniHost(domain);
+        const known = identities.get(host);
+        void resolveHttp3Identity(server, host, known?.organizationId || server.organizationId)
+            .then(identity => server.quic?.refreshCertificate?.(host, identity))
+            .catch(error => console.error(`[@cocreate/http] Failed to refresh HTTP/3 certificate for ${host}:`, error.message));
+        return result;
+    };
+    ingress.createServer = createServer;
+    (server.shutdownHandlers ??= new Set()).add(() => {
+        if (ingress.createServer === createServer) {
+            if (previous === undefined) delete ingress.createServer;
+            else ingress.createServer = previous;
+        }
+    });
+}
+
+class Http3Response extends Writable {
+    constructor(stream, method) {
+        super();
+        this.quicStream = stream;
+        this.method = method;
+        this.statusCode = 200;
+        this.headersSent = false;
+        this.headers = new Map();
+        this.suppressBody = method === 'HEAD';
     }
 
-    const url = new URL(request.url);
-    const requestHeaders = Object.fromEntries(request.headers);
-    requestHeaders.host ??= url.host;
+    setHeader(name, value) {
+        if (this.headersSent) throw new Error('Cannot set headers after they are sent.');
+        this.headers.set(String(name).toLowerCase(), Array.isArray(value) ? value.map(String) : String(value));
+        return this;
+    }
+
+    appendHeader(name, value) {
+        const key = String(name).toLowerCase();
+        const previous = this.headers.get(key);
+        return this.setHeader(key, previous === undefined
+            ? value
+            : [...(Array.isArray(previous) ? previous : [previous]), ...(Array.isArray(value) ? value : [value])]);
+    }
+
+    getHeader(name) { return this.headers.get(String(name).toLowerCase()); }
+    getHeaderNames() { return [...this.headers.keys()]; }
+    removeHeader(name) { this.headers.delete(String(name).toLowerCase()); }
+
+    writeHead(statusCode, statusMessage, headers) {
+        if (this.headersSent) throw new Error('Headers have already been sent.');
+        if (statusMessage && typeof statusMessage === 'object') headers = statusMessage;
+        this.statusCode = Number(statusCode);
+        if (!Number.isInteger(this.statusCode) || this.statusCode < 100 || this.statusCode > 599) {
+            throw new RangeError(`Invalid HTTP status code: ${statusCode}`);
+        }
+        if (headers && typeof headers === 'object') {
+            for (const [name, value] of Object.entries(headers)) this.setHeader(name, value);
+        }
+        this.flushHeaders();
+        return this;
+    }
+
+    flushHeaders() {
+        if (this.headersSent) return;
+        if (this.statusCode === 101) this.statusCode = 501;
+        this.suppressBody ||= this.statusCode === 204 || this.statusCode === 304;
+        const headers = { ':status': String(this.statusCode) };
+        for (const [name, value] of this.headers) {
+            if (name.startsWith(':') || http3ForbiddenHeaders.has(name)) continue;
+            headers[name] = value;
+        }
+        this.quicStream.sendHeaders(headers, { terminal: this.suppressBody });
+        this.headersSent = true;
+    }
+
+    _write(chunk, _encoding, callback) {
+        if (this.suppressBody) return callback();
+        this.flushHeaders();
+        writeQuicChunk(this.quicStream.writer, chunk).then(() => callback(), callback);
+    }
+
+    _final(callback) {
+        try {
+            this.flushHeaders();
+            if (this.suppressBody) return callback();
+            this.quicStream.writer.end().then(() => callback(), callback);
+        } catch (error) {
+            callback(error);
+        }
+    }
+
+    _destroy(error, callback) {
+        if (error) this.quicStream.destroy?.(error);
+        callback(error);
+    }
+}
+
+async function writeQuicChunk(writer, chunk) {
+    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    while (!writer.writeSync(bytes)) {
+        const { ondrain } = await import(/* webpackIgnore: true */ 'node:stream/iter');
+        const drain = ondrain(writer);
+        if (!drain) throw new Error('Native QUIC stream closed while waiting for write capacity.');
+        await drain;
+    }
+}
+
+export async function handleHttp3Request(server, stream, headers = stream?.headers) {
+    const authority = headers?.[':authority'] || headers?.host;
+    const path = headers?.[':path'] || '/';
+    const controller = new AbortController();
+    const requestHeaders = {};
+    for (const [name, value] of Object.entries(headers || {})) {
+        if (name.startsWith(':')) continue;
+        requestHeaders[name.toLowerCase()] = value;
+    }
+    if (authority) requestHeaders.host = authority;
+
     const req = {
-        url: `${url.pathname}${url.search}`,
-        method: request.method,
+        url: path,
+        method: headers?.[':method'] || 'GET',
         headers: requestHeaders,
-        socket: { encrypted: true },
+        httpVersion: '3.0',
+        httpVersionMajor: 3,
+        socket: { encrypted: true, alpnProtocol: 'h3' },
+        signal: controller.signal,
         async *[Symbol.asyncIterator]() {
-            if (request.body) yield* Readable.fromWeb(request.body);
+            for await (const batch of stream) {
+                for (const chunk of batch) yield Buffer.from(chunk);
+            }
         }
     };
-    request.signal?.addEventListener('abort', () => {
-        responseEnded = true;
-        res.writableEnded = true;
-        try { controller?.error(request.signal.reason); } catch {}
-        notifyClose();
-    }, { once: true });
-    void handleRequest(server, req, res).catch(error => {
-        if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'text/plain' });
-        res.end(error.message);
-    }).finally(() => { if (!res.writableEnded) res.end(); });
-    return response;
+    const res = new Http3Response(stream, req.method);
+    const abort = error => controller.abort(error);
+    stream.onerror = abort;
+    stream.onreset = abort;
+    const completed = finished(res);
+    const requestHandler = req.method === 'CONNECT'
+        ? Promise.resolve().then(() => {
+            res.writeHead(501, { 'Content-Type': 'text/plain; charset=utf-8' });
+            res.end('HTTP/3 CONNECT is not supported by this server.');
+        })
+        : !authority || !headers?.[':method'] || !headers?.[':path']
+            ? Promise.resolve().then(() => {
+                res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('Invalid HTTP/3 request headers.');
+            })
+            : handleRequest(server, req, res);
+    const handling = requestHandler
+        .catch(error => {
+            if (!res.headersSent) {
+                res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+                res.end('Internal Server Error');
+            } else if (!res.writableEnded) {
+                res.destroy(error);
+            }
+        })
+        .finally(() => { if (!res.writableEnded) res.end(); });
+    await Promise.all([completed, handling]);
 }
 
 /**
