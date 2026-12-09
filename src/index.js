@@ -67,6 +67,7 @@ function adaptHttp2Request(req, res) {
  */
 async function init(server) {
     const ports = server.config.get('ports') || {};
+    let http3Identities = new Map();
     const http = {
         createServer(port, secure = false) {
             const serverPort = Number(port);
@@ -85,7 +86,7 @@ async function init(server) {
                     allowHTTP1: true
                 }, (req, res) => {
                     if (req.httpVersionMajor === 2) adaptHttp2Request(req, res);
-                    if (server.quic?.[serverPort]?.listening) {
+                    if (server.quic?.[serverPort]?.listening && supportsHttp3Origin(http3Identities, req.headers.host)) {
                         const quicPort = server.quic[serverPort].port ?? serverPort;
                         res.setHeader('Alt-Svc', `h3=":${quicPort}"; ma=86400`);
                     } else {
@@ -129,6 +130,7 @@ async function init(server) {
             listener.handle({ onheaders: function onheaders(headers) {
                 return handleHttp3Request(server, this, headers);
             } });
+            http3Identities = identities;
             installCertificateRenewalHook(server, identities);
         } catch (error) {
             console.error('[@cocreate/http] HTTP/3 listener is unavailable:', error.message);
@@ -160,9 +162,18 @@ function normalizeHttp3Hosts(config, server) {
 
 function normalizeSniHost(host) {
     const value = String(host || '').trim().toLowerCase();
-    return value.startsWith('[') && value.includes(']:')
-        ? value.slice(1, value.indexOf(']:'))
-        : value.replace(/:\d+$/, '');
+    if (value.startsWith('[')) return value.slice(1, value.indexOf(']'));
+    return value.indexOf(':') === value.lastIndexOf(':') ? value.replace(/:\d+$/, '') : value;
+}
+
+function supportsHttp3Origin(identities, authority) {
+    const host = normalizeSniHost(authority);
+    if (!host) return false;
+    const exact = identities.get(host);
+    if (exact) return exact.authoritative;
+    const dot = host.indexOf('.');
+    const wildcard = dot > 0 && identities.get('*' + host.slice(dot));
+    return Boolean(wildcard?.authoritative);
 }
 
 async function resolveHttp3Identity(server, host, organizationId) {
@@ -203,7 +214,7 @@ async function resolveHttp3Identities(server, config, port) {
             port: Number(entry.port ?? port),
             authoritative: entry.authoritative !== false
         };
-        identities.set(host, { ...identity, certificateHost });
+        identities.set(host, { ...identity, certificateHost, authoritative: entry.authoritative !== false });
     }
     return { sni, identities };
 }
