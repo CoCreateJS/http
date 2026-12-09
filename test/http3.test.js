@@ -3,7 +3,6 @@ import { connect as connectHttp2 } from 'node:http2';
 import { request as httpsRequest } from 'node:https';
 import { once } from 'node:events';
 import test from 'node:test';
-import { generateKeyPairSync } from 'node:crypto';
 import { handleHttp3Request, default as httpModule } from '../src/index.js';
 import { createSelfSignedCert } from '../../tls/src/index.js';
 
@@ -26,9 +25,9 @@ test('adapts native HTTP/3 request and response streams to the existing file han
         }
     };
     const stream = {
-        sendHeaders(headers, options) { responseHeaders.push({ headers, options }); },
+        sendHeaders(headers, options) { responseHeaders.push({ headers: { ...headers }, options }); },
         writer: {
-            writeSync(chunk) { responseChunks.push(Buffer.from(chunk)); return true; },
+            async write(chunk) { responseChunks.push(Buffer.from(chunk)); },
             async end() {}
         },
         async *[Symbol.asyncIterator]() { yield [Buffer.from('request '), Buffer.from('body')]; },
@@ -79,11 +78,15 @@ test('HTTP/3 requires explicit enablement and an available native QUIC runtime',
 
 test('loads CoCreate TLS identities into native SNI contexts in memory', async () => {
     const tls = await createSelfSignedCert('example.test');
-    const privateKey = generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' });
+    const shared = await createSelfSignedCert('*.example.test');
     let nativeOptions;
     let certificateLookups = 0;
     let refreshed;
-    const config = { enabled: true, hosts: { 'example.test': 'org-1', 'api.example.test': 'org-2' } };
+    const config = { enabled: true, hosts: {
+        'example.test': 'org-1',
+        'api.example.test': { organizationId: 'org-2', certificateHost: 'cert.example.test', authoritative: false },
+        '*.example.test': { organizationId: 'org-2', certificateHost: 'cert.example.test' }
+    } };
     const server = {
         organizationId: 'org-1',
         shutdownHandlers: new Set(),
@@ -95,7 +98,7 @@ test('loads CoCreate TLS identities into native SNI contexts in memory', async (
             async checkCertificate(host, organizationId) {
                 certificateLookups++;
                 assert.equal(organizationId, host === 'example.test' ? 'org-1' : 'org-2');
-                return { valid: true, key: privateKey, cert: 'PEM CERTIFICATE' };
+                return { valid: true, ...(host === 'example.test' ? tls : shared), domain: host };
             }
         },
         quic: {
@@ -105,29 +108,48 @@ test('loads CoCreate TLS identities into native SNI contexts in memory', async (
                 nativeOptions = options;
                 return { handle(handlers) { this.handlers = handlers; } };
             },
-            refreshCertificate(host, identity) { refreshed = { host, identity }; }
+            refreshCertificate(host, identity) { refreshed = { host, identity }; return true; }
         }
     };
 
     await httpModule.init(server);
     assert.equal(certificateLookups, 2);
     assert.equal(nativeOptions.sni['example.test'].keys[0].type, 'private');
-    assert.equal(nativeOptions.sni['example.test'].certs[0].toString(), 'PEM CERTIFICATE');
+    assert.equal(nativeOptions.sni['example.test'].certs[0].toString(), tls.cert);
+    assert.equal(nativeOptions.sni['api.example.test'].authoritative, false);
+    assert.equal(nativeOptions.sni['*'].certs[0], nativeOptions.sni['api.example.test'].certs[0]);
     assert.equal(nativeOptions.sni['api.example.test'].port, 8443);
-    await server.ingress.createServer('api.example.test');
+    await server.ingress.createServer('cert.example.test');
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(refreshed.host, 'api.example.test');
-    assert.equal(refreshed.identity.cert.toString(), 'PEM CERTIFICATE');
+    assert.equal(refreshed.host, 'cert.example.test');
+    assert.equal(refreshed.identity.cert.toString(), shared.cert);
+    assert.equal(certificateLookups, 3);
 });
 
 test('creates a secure HTTP/2 listener with HTTP/1 compatibility', { timeout: 10000 }, async t => {
     const { cert, key } = await createSelfSignedCert('localhost');
     let observedAuthority;
     let observedAltSvc;
-    const quic = { 0: { listening: false, port: 0 } };
+    const wildcard = await createSelfSignedCert('*.example.test');
+    const quic = {
+        available: true,
+        0: { listening: false, port: 0, handle(handlers) { this.handlers = handlers; } },
+        createServer() { return this[0]; }
+    };
+    const http3 = { enabled: true, hosts: {
+        localhost: {},
+        '*.example.test': {},
+        'private.example.test': { certificateHost: '*.example.test', authoritative: false },
+        'uncovered.test': { certificateHost: '*.example.test' }
+    } };
     const server = {
-        config: { get: key => key === 'ports' ? { http: 8080, https: 0 } : undefined },
-        tls: { createHttpsOptions: () => ({ cert, key }) },
+        config: { get: name => name === 'ports' ? { http: 8080, https: 0 } : name === 'http3' ? http3 : undefined },
+        tls: {
+            createHttpsOptions: () => ({ cert, key }),
+            async checkCertificate(host) {
+                return { valid: true, ...(host === 'localhost' ? { cert, key } : wildcard), domain: host };
+            }
+        },
         quic,
         files: {
             async send(request, response) {
@@ -167,15 +189,32 @@ test('creates a secure HTTP/2 listener with HTTP/1 compatibility', { timeout: 10
 
     quic[0].listening = true;
     quic[0].port = secure.address().port;
-    const advertised = await new Promise((resolve, reject) => {
+    const port = secure.address().port;
+    const getAltSvc = host => new Promise((resolve, reject) => {
         httpsRequest({
-            hostname: 'localhost', port: secure.address().port, path: '/alt-svc', rejectUnauthorized: false
+            hostname: 'localhost', port, headers: { host }, path: '/alt-svc', rejectUnauthorized: false
         }, response => {
             response.resume();
             response.on('end', () => resolve(response.headers['alt-svc']));
         }).once('error', reject).end();
     });
-    assert.equal(advertised, `h3=":${secure.address().port}"; ma=86400`);
+    const advertised = `h3=":${port}"; ma=86400`;
+    assert.equal(await getAltSvc(`localhost:${port}`), advertised);
+    assert.equal(await getAltSvc(`docs.example.test:${port}`), advertised);
+    assert.equal(await getAltSvc(`deep.docs.example.test:${port}`), 'clear');
+    assert.equal(await getAltSvc(`example.test:${port}`), 'clear');
+    assert.equal(await getAltSvc(`private.example.test:${port}`), 'clear');
+    assert.equal(await getAltSvc(`uncovered.test:${port}`), 'clear');
+    assert.equal(await getAltSvc('localhost:443'), 'clear');
+
+    const otherSni = Object.assign(mockStream(), { session: { servername: 'localhost' } });
+    await quic[0].handlers.onheaders.call(otherSni, { ...requestHeaders, ':authority': `docs.example.test:${port}` });
+    assert.equal(otherSni.headers[0][':status'], '421');
+    const wildcardSni = Object.assign(mockStream(), { session: { servername: 'docs.example.test' } });
+    await quic[0].handlers.onheaders.call(wildcardSni, { ...requestHeaders, ':authority': `docs.example.test:${port}` });
+    assert.equal(wildcardSni.headers[0][':status'], '200');
+    quic[0].listening = false;
+    assert.equal(await getAltSvc(`localhost:${port}`), 'clear');
 
     const legacyResponse = await new Promise((resolve, reject) => {
         const legacyRequest = httpsRequest({
@@ -189,4 +228,266 @@ test('creates a secure HTTP/2 listener with HTTP/1 compatibility', { timeout: 10
         legacyRequest.end();
     });
     assert.deepEqual(legacyResponse, { status: 200, body: 'served /http1' });
+});
+
+const requestHeaders = {
+    ':method': 'GET', ':scheme': 'https', ':path': '/test', ':authority': 'example.test'
+};
+
+function mockStream(body) {
+    const chunks = [];
+    const headers = [];
+    const informational = [];
+    return {
+        chunks, headers, informational,
+        sendHeaders(fields, { terminal }) { headers.push({ ...fields, terminal }); },
+        sendInformationalHeaders(fields) { informational.push({ ...fields }); },
+        writer: { async write(chunk) { chunks.push(chunk); }, async end() {} },
+        async *[Symbol.asyncIterator]() { if (body) yield [Buffer.from(body)]; },
+        destroy(_error, options) { this.destroyed = true; this.destroyCode = options?.code; }
+    };
+}
+
+test('rejects malformed requests, contradictory authority, CONNECT and early data before dispatch', async () => {
+    const server = { files: { send() { assert.fail('request reached application'); } } };
+    for (const [fields, status, early] of [
+        [{ ':scheme': undefined }, 0x10en],
+        [{ ':scheme': 'http' }, 0x10en],
+        [{ ':method': ['GET', 'POST'] }, 0x10en],
+        [{ ':method': 'GET ' }, 0x10en],
+        [{ ':authority': 'user@example.test' }, 0x10en],
+        [{ host: 'example.test:8443' }, 0x10en],
+        [{ host: ['example.test', 'example.test'] }, 0x10en],
+        [{ ':path': 'https://example.test/' }, 0x10en],
+        [{ ':path': '/bad%z1' }, 0x10en],
+        [{ 'x-test': 'line\nfeed' }, 0x10en],
+        [{ connection: 'upgrade' }, 0x10en],
+        [{ ':method': 'CONNECT', ':authority': 'example.test:443', ':scheme': undefined, ':path': undefined }, '501'],
+        [{ ':method': 'CONNECT', ':protocol': 'websocket' }, '501'],
+        [{ ':method': 'HEAD' }, '425', true],
+        [{ 'early-data': '1' }, '425']
+    ]) {
+        const headers = { ...requestHeaders, ...fields };
+        for (const name of Object.keys(headers)) if (headers[name] === undefined) delete headers[name];
+        const stream = Object.assign(mockStream(), { early });
+        await handleHttp3Request(server, stream, headers);
+        assert.equal(stream.destroyCode ?? stream.headers[0]?.[':status'], status, JSON.stringify(fields));
+    }
+});
+
+test('sends informational headers and suppresses HEAD, 204, 205 and 304 bodies', async () => {
+    for (const [method, status, length] of [
+        ['HEAD', 200, '12'], ['GET', 204, undefined], ['GET', 205, '0'], ['GET', 304, '12']
+    ]) {
+        const server = { files: { send(_req, res) {
+            res.writeEarlyHints({ link: '</asset>; rel=preload', 'content-length': '12' });
+            res.writeHead(status, { 'content-length': '12', connection: 'x-hop', 'x-hop': 'drop', upgrade: 'h3' });
+            res.end('ignored body');
+        } } };
+        const stream = mockStream();
+        await handleHttp3Request(server, stream, { ...requestHeaders, ':method': method });
+        assert.deepEqual(stream.informational, [{ ':status': '103', link: '</asset>; rel=preload' }]);
+        assert.equal(stream.headers[0][':status'], String(status));
+        assert.equal(stream.headers[0]['content-length'], length);
+        assert.equal(stream.headers[0].terminal, true);
+        assert.equal(stream.headers[0]['x-hop'], undefined);
+        assert.equal(stream.headers[0].upgrade, undefined);
+        assert.equal(stream.chunks.length, 0);
+    }
+});
+
+test('serializes async QUIC writes without duplicate chunks and cancels pending writes', { timeout: 2000 }, async () => {
+    const server = { files: { send(_req, res) { res.write('first'); res.end('second'); } } };
+    const stream = mockStream();
+    const first = Promise.withResolvers();
+    const calls = [];
+    stream.writer.write = async (chunk, { signal }) => {
+        calls.push(chunk.toString());
+        await new Promise((resolve, reject) => {
+            const abort = () => reject(signal.reason);
+            signal.addEventListener('abort', abort, { once: true });
+            first.promise.then(() => {
+                signal.removeEventListener('abort', abort);
+                resolve();
+            });
+        });
+    };
+
+    const request = handleHttp3Request(server, stream, requestHeaders);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ['first']);
+    stream.onstopsending(new Error('peer cancelled'));
+    await request;
+    first.resolve();
+    assert.deepEqual(calls, ['first']);
+    assert.equal(stream.destroyed, true);
+    assert.equal(stream.destroyCode, 0x10cn);
+});
+
+test('connection termination releases a pending HTTP transport response listener', { timeout: 2000 }, async () => {
+    const connection = Promise.withResolvers();
+    const dispatched = Promise.withResolvers();
+    const server = {
+        responseListeners: new Map(),
+        db: { async getOrganization() { return { uuid: 'org' }; } },
+        authorize: { async request(payload) { return { ...payload, authorize: true }; } },
+        emit() { dispatched.resolve(); return true; }
+    };
+    const stream = mockStream(JSON.stringify({ execute: 'workflow.run', uuid: 'pending' }));
+    stream.closed = connection.promise;
+    const request = handleHttp3Request(server, stream, { ...requestHeaders, ':method': 'POST', ':path': '/' });
+    await dispatched.promise;
+    assert.equal(server.responseListeners.size, 1);
+    connection.resolve();
+    await request;
+    assert.equal(server.responseListeners.size, 0);
+});
+
+test('native HTTP/3 adapter streams concurrent requests on one connection', { timeout: 20000 }, async t => {
+    let native;
+    try { native = await import('node:quic'); }
+    catch (error) {
+        if (error.code === 'ERR_UNKNOWN_BUILTIN_MODULE') return t.skip('node:quic is unavailable');
+        throw error;
+    }
+    const { init: initQuic } = await import('../../quic/src/index.js');
+    const { cert, key } = await createSelfSignedCert('localhost');
+    let wildcard = await createSelfSignedCert('*.example.test');
+    const config = { enabled: true, hosts: {
+        localhost: {},
+        '*.example.test': { certificateHost: 'example.test' },
+        'api.example.test': { certificateHost: 'example.test' }
+    } };
+    const server = {
+        config: { get: name => name === 'ports' ? { http: 8080, https: 0 } : name === 'http3' ? config : undefined },
+        tls: {
+            createHttpsOptions: () => ({ cert, key }),
+            async checkCertificate(host) {
+                return { valid: true, ...(host === 'localhost' ? { cert, key } : wildcard), domain: host };
+            }
+        },
+        files: { async send(req, res, { rawBody }) {
+            if (req.method === 'HEAD') return res.writeHead(200, { 'Content-Length': '4' }).end('body');
+            if (req.method === 'GET') return res.end('native HTTP/3');
+            for (let offset = 0; offset < rawBody.length; offset += 16384) {
+                if (!res.write(rawBody.subarray(offset, offset + 16384))) await once(res, 'drain');
+            }
+            res.end();
+        } }
+    };
+    server.quic = await initQuic(server);
+    assert.equal(server.quic.available, true);
+    server.http = await httpModule.init(server);
+    server.http[0].listen(0, '127.0.0.1');
+    await once(server.http[0], 'listening');
+    t.after(() => new Promise(resolve => server.http[0].close(resolve)));
+    const port = server.http[0].address().port;
+    const listener = server.quic[0];
+    await listener.start({ port, address: '127.0.0.1' });
+    t.after(() => listener.stop({ gracePeriodMs: 0 }));
+    const session = await native.connect(listener.address, { servername: 'localhost', ca: Buffer.from(cert) });
+    try {
+        await session.opened;
+        const roundTrip = async (method, body, extraHeaders) => {
+            const stream = session.createBidirectionalStream({
+                headers: {
+                    ':method': method, ':scheme': 'https', ':path': '/test', ':authority': `localhost:${port}`,
+                    ...extraHeaders
+                },
+                body
+            });
+            const received = [];
+            for await (const batch of stream) for (const chunk of batch) received.push(Buffer.from(chunk));
+            return { status: stream.headers[':status'], body: Buffer.concat(received) };
+        };
+        await Promise.all([17, 213].map(async value => {
+            const expected = Buffer.alloc(512 * 1024, value);
+            async function* body() {
+                for (let offset = 0; offset < expected.length; offset += 8192) {
+                    yield expected.subarray(offset, offset + 8192);
+                }
+            }
+            assert.deepEqual(await roundTrip('POST', body()), { status: 200, body: expected });
+        }));
+        assert.deepEqual(await roundTrip('HEAD'), { status: 200, body: Buffer.alloc(0) });
+        assert.equal((await roundTrip('GET', undefined, { 'early-data': '1' })).status, 425);
+    } finally {
+        await session.close();
+    }
+
+    const probe = async (hostname, certificate) => {
+        const peer = await native.connect(listener.address, { servername: hostname, ca: Buffer.from(certificate) });
+        try {
+            await peer.opened;
+            const stream = peer.createBidirectionalStream({ headers: {
+                ':method': 'GET', ':scheme': 'https', ':path': '/test', ':authority': `${hostname}:${port}`
+            } });
+            const chunks = [];
+            for await (const batch of stream) for (const chunk of batch) chunks.push(Buffer.from(chunk));
+            assert.equal(stream.headers[':status'], 200);
+            assert.equal(Buffer.concat(chunks).toString(), 'native HTTP/3');
+        } finally {
+            await peer.close();
+        }
+    };
+    await probe('docs.example.test', wildcard.cert);
+    await probe('api.example.test', wildcard.cert);
+    wildcard = await createSelfSignedCert('*.example.test');
+    const renewed = once(listener, 'listening');
+    server.ingress.createServer('example.test');
+    await renewed;
+    await probe('docs.example.test', wildcard.cert);
+    await probe('api.example.test', wildcard.cert);
+    await probe('localhost', cert);
+
+    await t.test('independent curl HTTP/3 client', async t => {
+        const { execFile, execFileSync } = await import('node:child_process');
+        const { promisify } = await import('node:util');
+        const curl = process.env.COCREATE_HTTP3_CURL || 'curl';
+        let version;
+        try { version = execFileSync(curl, ['--version'], { encoding: 'utf8' }); }
+        catch (error) {
+            if (error.code === 'ENOENT') return t.skip('curl is unavailable');
+            throw error;
+        }
+        if (!/^Features:.*\bHTTP3\b/m.test(version)) return t.skip('curl lacks HTTP/3 support');
+        const { stdout } = await promisify(execFile)(curl, [
+            '--http3-only', '--insecure', '--noproxy', '*', '--silent', '--show-error',
+            '--max-time', '5', '--write-out', '\n%{http_version}', `https://localhost:${port}/test`,
+            '--resolve', `localhost:${port}:127.0.0.1`
+        ]);
+        assert.equal(stdout, 'native HTTP/3\n3');
+    });
+});
+
+test('a stalled QUIC certificate lookup leaves TCP HTTPS available', { timeout: 2000 }, async t => {
+    const { cert, key } = await createSelfSignedCert('localhost');
+    const server = {
+        config: { get: name => name === 'ports' ? { http: 8080, https: 0 } : name === 'http3'
+            ? { enabled: true, host: 'localhost', startTimeoutMs: 15 } : undefined },
+        tls: {
+            createHttpsOptions: () => ({ cert, key }),
+            checkCertificate() { return new Promise(() => {}); }
+        },
+        quic: { available: true, createServer() { assert.fail('QUIC started without a certificate'); } },
+        files: { send(_req, res) { res.end('fallback'); } }
+    };
+    const https = (await httpModule.init(server))[0];
+    https.listen(0, '127.0.0.1');
+    await once(https, 'listening');
+    t.after(() => new Promise(resolve => https.close(resolve)));
+    await new Promise((resolve, reject) => {
+        httpsRequest({
+            hostname: '127.0.0.1', port: https.address().port, rejectUnauthorized: false
+        }, async response => {
+            try {
+                assert.equal(response.statusCode, 200);
+                assert.equal(response.headers['alt-svc'], 'clear');
+                const chunks = [];
+                for await (const chunk of response) chunks.push(chunk);
+                assert.equal(Buffer.concat(chunks).toString(), 'fallback');
+                resolve();
+            } catch (error) { reject(error); }
+        }).once('error', reject).end();
+    });
 });

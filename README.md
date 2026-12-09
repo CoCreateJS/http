@@ -35,8 +35,12 @@ HTTP/3 listener failure is logged without stopping the TCP listeners.
 
 Certificates are retrieved from CoCreate TLS and passed to Node in memory.
 Configure `http3.host` for a single host or `http3.hosts` as a map from SNI
-hostname to organization UUID. Node's native endpoint supports SNI context
-updates for new connections after certificate renewal.
+hostname to organization UUID or an object with `organizationId` and an optional
+`certificateHost` for shared certificates. Renewal refreshes all contexts using
+that certificate through a bounded QUIC restart. HTTPS advertises HTTP/3 while
+the UDP listener is operational and the configured origin and certificate cover
+the requested authority. CoCreate disables TLS 0-RTT and rejects HTTP/3 requests
+marked as early data before application dispatch.
 
 Node implements HTTP/3 framing and QPACK. CoCreate handles application
 semantics. Node does not implement server push or higher-level routing, and its

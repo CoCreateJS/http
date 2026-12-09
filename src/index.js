@@ -2,7 +2,8 @@ import Http from 'node:http';
 import { createSecureServer } from 'node:http2';
 import { Writable } from 'node:stream';
 import { finished } from 'node:stream/promises';
-import { createPrivateKey } from 'node:crypto';
+import { isIP } from 'node:net';
+import { createPrivateKey, X509Certificate } from 'node:crypto';
 import { uuid } from '@cocreate/utils';
 
 const hasDestinationExpression = value => (Array.isArray(value) ? value : [value])
@@ -86,11 +87,14 @@ async function init(server) {
                     allowHTTP1: true
                 }, (req, res) => {
                     if (req.httpVersionMajor === 2) adaptHttp2Request(req, res);
-                    if (server.quic?.[serverPort]?.listening && supportsHttp3Origin(http3Identities, req.headers.host)) {
+                    const authority = req.headers[':authority'] ?? req.headers.host;
+                    if (server.quic?.[serverPort]?.listening &&
+                        (!req.headers.host || sameAuthority(authority, req.headers.host)) &&
+                        supportsHttp3Origin(http3Identities, authority, listener.address()?.port)) {
                         const quicPort = server.quic[serverPort].port ?? serverPort;
                         res.setHeader('Alt-Svc', `h3=":${quicPort}"; ma=86400`);
                     } else {
-                        res.setHeader('Alt-Svc', 'clear');
+                        res.setHeader?.('Alt-Svc', 'clear');
                     }
                     return handleRequest(server, req, res);
                 })
@@ -124,11 +128,12 @@ async function init(server) {
     if (http3Enabled && server.quic?.available === true && server.quic?.createServer) {
         const port = Number(ports.https ?? 443);
         try {
-            const { sni, identities } = await resolveHttp3Identities(server, http3Config, port);
+            const { sni, identities } = await loadHttp3Identities(server, http3Config, port);
             const { enabled: _enabled, hosts: _hosts, host: _host, ...options } = http3Config;
-            const listener = server.quic.createServer(port, { ...options, sni });
+            const listener = server.quic.createServer(port, { ...options, alpn: 'h3', sni });
             listener.handle({ onheaders: function onheaders(headers) {
-                return handleHttp3Request(server, this, headers);
+                return handleHttp3Request(server, this, headers,
+                    authority => supportsHttp3Origin(identities, authority, http[port].address()?.port, this.session?.servername));
             } });
             http3Identities = identities;
             installCertificateRenewalHook(server, identities);
@@ -138,10 +143,6 @@ async function init(server) {
     }
     return http;
 }
-
-const http3ForbiddenHeaders = new Set([
-    'connection', 'keep-alive', 'proxy-connection', 'transfer-encoding', 'upgrade', 'te'
-]);
 
 function normalizeHttp3Hosts(config, server) {
     const hosts = config.hosts;
@@ -160,20 +161,60 @@ function normalizeHttp3Hosts(config, server) {
     return host ? [{ host, organizationId: server.organizationId }] : [];
 }
 
-function normalizeSniHost(host) {
-    const value = String(host || '').trim().toLowerCase();
-    if (value.startsWith('[')) return value.slice(1, value.indexOf(']'));
-    return value.indexOf(':') === value.lastIndexOf(':') ? value.replace(/:\d+$/, '') : value;
+const fieldName = /^[!#$%&'*+.^_`|~0-9a-z-]+$/i;
+const dnsName = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/;
+
+function parseAuthority(authority) {
+    if (typeof authority !== 'string') return;
+    const match = /^(\[[0-9a-f:.]+\]|[a-z0-9.-]+)(?::([0-9]{1,5}))?$/i.exec(authority);
+    if (!match || match[0] !== authority) return;
+    const [, name, port] = match;
+    const bracketed = name.startsWith('[');
+    const host = (bracketed ? name.slice(1, -1) : name).toLowerCase();
+    if (bracketed ? isIP(host) !== 6 : !dnsName.test(host)) return;
+    const originPort = port === undefined ? 443 : Number(port);
+    if (originPort < 1 || originPort > 65535) return;
+    try {
+        const url = new URL(`https://${authority}`);
+        if (!bracketed && url.hostname !== host) return;
+        return { host: bracketed ? url.hostname.slice(1, -1) : host, port: originPort, explicitPort: port !== undefined };
+    } catch {
+        return undefined;
+    }
 }
 
-function supportsHttp3Origin(identities, authority) {
-    const host = normalizeSniHost(authority);
-    if (!host) return false;
-    const exact = identities.get(host);
-    if (exact) return exact.authoritative;
+function sameAuthority(first, second) {
+    const a = parseAuthority(first);
+    const b = parseAuthority(second);
+    return Boolean(a && b && a.host === b.host && a.port === b.port);
+}
+
+function normalizeSniHost(host) {
+    const name = String(host || '').trim().toLowerCase();
+    if (name === '*' || name.startsWith('*.') && dnsName.test(name.slice(2))) return name;
+    if (isIP(name) === 6) return parseAuthority(`[${name}]`)?.host;
+    return parseAuthority(name)?.host;
+}
+
+function certificateCovers(certificate, host) {
+    const now = Date.now();
+    if (now < certificate.validFromDate.getTime() || now >= certificate.validToDate.getTime()) return false;
+    return Boolean(isIP(host) ? certificate.checkIP(host)
+        : certificate.checkHost(host, { subject: 'never', partialWildcards: false }));
+}
+
+function supportsHttp3Origin(identities, authority, boundPort, servername) {
+    const origin = parseAuthority(authority);
+    if (!origin) return false;
+    const { host, port } = origin;
     const dot = host.indexOf('.');
-    const wildcard = dot > 0 && identities.get('*' + host.slice(dot));
-    return Boolean(wildcard?.authoritative);
+    const identity = identities.get(host) || (dot > 0 ? identities.get('*' + host.slice(dot)) : undefined)
+        || identities.get('*');
+    if (!identity?.authoritative || port !== (identity.port || boundPort) ||
+        !certificateCovers(identity.certificate, host)) return false;
+    if (servername === undefined) return true;
+    const selected = identities.get(servername) || identities.values().find(entry => entry.fallback);
+    return Boolean(selected && (selected === identity || certificateCovers(selected.certificate, host)));
 }
 
 async function resolveHttp3Identity(server, host, organizationId) {
@@ -189,32 +230,86 @@ async function resolveHttp3Identity(server, host, organizationId) {
     if (!credentials?.valid || !credentials.cert || !credentials.key) {
         throw new Error(`No valid CoCreate TLS certificate is available for HTTP/3 host ${host}.`);
     }
+    const key = createPrivateKey(credentials.key);
+    const certificate = new X509Certificate(credentials.cert);
+    if (!certificate.checkPrivateKey(key)) {
+        throw new Error(`CoCreate TLS certificate and key do not match for HTTP/3 host ${host}.`);
+    }
     return {
-        key: createPrivateKey(credentials.key),
+        key,
         cert: Buffer.from(credentials.cert),
+        certificate,
+        certificateHost: normalizeSniHost(credentials.domain || host),
         organizationId: orgId
     };
 }
 
-async function resolveHttp3Identities(server, config, port) {
+async function loadHttp3Identities(server, config, port) {
+    let timer;
+    const controller = new AbortController();
+    const timeout = Number.isFinite(config.startTimeoutMs) &&
+        config.startTimeoutMs >= 0 && config.startTimeoutMs <= 2147483647
+        ? config.startTimeoutMs : 10000;
+    try {
+        return await Promise.race([
+            resolveHttp3Identities(server, config, port, controller.signal),
+            new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                    const error = new Error('HTTP/3 certificate lookup timed out.');
+                    controller.abort(error);
+                    reject(error);
+                }, timeout);
+            })
+        ]);
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+async function resolveHttp3Identities(server, config, port, signal) {
     const hosts = normalizeHttp3Hosts(config, server);
     if (!hosts.length) throw new Error('Set http3.host or http3.hosts before enabling HTTP/3.');
-    const sni = {};
+    const sni = Object.create(null);
     const identities = new Map();
+    const certificates = new Map();
     for (const entry of hosts) {
+        signal.throwIfAborted();
         const host = normalizeSniHost(entry.host);
-        if (!host || host === '*' && !entry.certificateHost) {
+        const certificateHost = normalizeSniHost(entry.certificateHost || host);
+        if (!host || !certificateHost || certificateHost === '*') {
             throw new Error('Each HTTP/3 host entry must name a certificate host.');
         }
-        const certificateHost = entry.certificateHost || host;
-        const identity = await resolveHttp3Identity(server, certificateHost, entry.organizationId);
-        sni[host] = {
+        const key = JSON.stringify([certificateHost, entry.organizationId || server.organizationId]);
+        if (!certificates.has(key)) {
+            certificates.set(key, await resolveHttp3Identity(server, certificateHost, entry.organizationId));
+        }
+        const identity = certificates.get(key);
+        const authority = parseAuthority(entry.host);
+        const configuredPort = entry.port ?? (authority?.explicitPort ? authority.port : port);
+        const authoritative = entry.authoritative !== false;
+        const context = {
             keys: [identity.key],
             certs: [identity.cert],
-            port: Number(entry.port ?? port),
-            authoritative: entry.authoritative !== false
+            port: Number(configuredPort),
+            authoritative,
+            verifyPrivateKey: true,
+            certificateHost: identity.certificateHost,
+            organizationId: identity.organizationId
         };
-        identities.set(host, { ...identity, certificateHost, authoritative: entry.authoritative !== false });
+        if (!Number.isInteger(context.port) || context.port < 0 || context.port > 65535) {
+            throw new Error(`Invalid HTTP/3 origin port for ${host}.`);
+        }
+        const fallback = host.startsWith('*') || isIP(host) !== 0;
+        identities.set(host, { ...identity, port: context.port, authoritative, fallback });
+        if (fallback) {
+            // IP clients omit SNI. Native QUIC selects exact DNS names and one fallback identity.
+            if (sni['*'] && sni['*'].certs[0] !== identity.cert) {
+                throw new Error('Native QUIC supports one default certificate for wildcard and IP origins.');
+            }
+            sni['*'] = context;
+        } else {
+            sni[host] = context;
+        }
     }
     return { sni, identities };
 }
@@ -222,13 +317,31 @@ async function resolveHttp3Identities(server, config, port) {
 function installCertificateRenewalHook(server, identities) {
     const ingress = server.ingress ??= {};
     const previous = ingress.createServer;
+    const pending = new Map();
     const createServer = domain => {
         const result = previous?.call(ingress, domain);
         const host = normalizeSniHost(domain);
-        const known = identities.get(host);
-        void resolveHttp3Identity(server, host, known?.organizationId || server.organizationId)
-            .then(identity => server.quic?.refreshCertificate?.(host, identity))
-            .catch(error => console.error(`[@cocreate/http] Failed to refresh HTTP/3 certificate for ${host}:`, error.message));
+        const groups = new Map();
+        for (const identity of identities.values()) {
+            if (identity.certificateHost !== host) continue;
+            const group = groups.get(identity.organizationId) || [];
+            group.push(identity);
+            groups.set(identity.organizationId, group);
+        }
+        for (const [organizationId, group] of groups) {
+            const key = JSON.stringify([host, organizationId]);
+            if (pending.has(key)) continue;
+            const refresh = Promise.resolve()
+                .then(() => resolveHttp3Identity(server, host, organizationId))
+                .then(async identity => {
+                    if (await server.quic?.refreshCertificate?.(host, identity)) {
+                        for (const current of group) Object.assign(current, identity);
+                    }
+                })
+                .catch(error => console.error(`[@cocreate/http] Failed to refresh HTTP/3 certificate for ${host}:`, error.message))
+                .finally(() => pending.delete(key));
+            pending.set(key, refresh);
+        }
         return result;
     };
     ingress.createServer = createServer;
@@ -241,19 +354,21 @@ function installCertificateRenewalHook(server, identities) {
 }
 
 class Http3Response extends Writable {
-    constructor(stream, method) {
+    constructor(stream, method, signal) {
         super();
         this.quicStream = stream;
         this.method = method;
+        this.signal = signal;
         this.statusCode = 200;
         this.headersSent = false;
         this.headers = new Map();
-        this.suppressBody = method === 'HEAD';
     }
 
     setHeader(name, value) {
         if (this.headersSent) throw new Error('Cannot set headers after they are sent.');
-        this.headers.set(String(name).toLowerCase(), Array.isArray(value) ? value.map(String) : String(value));
+        Http.validateHeaderName(name);
+        for (const item of Array.isArray(value) ? value : [value]) Http.validateHeaderValue(name, item);
+        this.headers.set(name.toLowerCase(), Array.isArray(value) ? value.map(String) : String(value));
         return this;
     }
 
@@ -267,7 +382,14 @@ class Http3Response extends Writable {
 
     getHeader(name) { return this.headers.get(String(name).toLowerCase()); }
     getHeaderNames() { return [...this.headers.keys()]; }
-    removeHeader(name) { this.headers.delete(String(name).toLowerCase()); }
+    removeHeader(name) {
+        if (this.headersSent) throw new Error('Cannot remove headers after they are sent.');
+        this.headers.delete(String(name).toLowerCase());
+    }
+
+    writeContinue() { this.writeHead(100); }
+    writeProcessing() { this.writeHead(102); }
+    writeEarlyHints(headers) { this.writeHead(103, headers); }
 
     writeHead(statusCode, statusMessage, headers) {
         if (this.headersSent) throw new Error('Headers have already been sent.');
@@ -276,110 +398,192 @@ class Http3Response extends Writable {
         if (!Number.isInteger(this.statusCode) || this.statusCode < 100 || this.statusCode > 599) {
             throw new RangeError(`Invalid HTTP status code: ${statusCode}`);
         }
-        if (headers && typeof headers === 'object') {
-            for (const [name, value] of Object.entries(headers)) this.setHeader(name, value);
+        if (this.statusCode === 101) throw new RangeError('HTTP/3 does not support status 101.');
+        if (this.statusCode < 200) {
+            try {
+                const fields = new Map();
+                for (const [name, value] of Object.entries(headers || {})) {
+                    Http.validateHeaderName(name);
+                    for (const item of Array.isArray(value) ? value : [value]) Http.validateHeaderValue(name, item);
+                    fields.set(name.toLowerCase(), value);
+                }
+                if (this.quicStream.sendInformationalHeaders(this.getWireHeaders(fields)) === false) {
+                    throw new Error('Native QUIC refused informational headers.');
+                }
+            } finally {
+                this.statusCode = 200;
+            }
+            return this;
         }
+        for (const [name, value] of Object.entries(headers || {})) this.setHeader(name, value);
         this.flushHeaders();
         return this;
     }
 
-    flushHeaders() {
-        if (this.headersSent) return;
-        if (this.statusCode === 101) this.statusCode = 501;
-        this.suppressBody ||= this.statusCode === 204 || this.statusCode === 304;
-        const headers = { ':status': String(this.statusCode) };
-        for (const [name, value] of this.headers) {
-            if (name.startsWith(':') || http3ForbiddenHeaders.has(name)) continue;
+    getWireHeaders(fields) {
+        const headers = { __proto__: null, ':status': String(this.statusCode) };
+        const connectionFields = String(fields.get('connection') || '').toLowerCase()
+            .split(',').map(name => name.trim());
+        for (const [name, value] of fields) {
+            if (http2ForbiddenHeaders.has(name) || connectionFields.includes(name)) continue;
+            if (name === 'content-length' && (this.statusCode < 200 || this.statusCode === 204 || this.statusCode === 205)) continue;
             headers[name] = value;
         }
-        this.quicStream.sendHeaders(headers, { terminal: this.suppressBody });
+        if (this.statusCode === 205) headers['content-length'] = '0';
+        return headers;
+    }
+
+    flushHeaders() {
+        if (this.headersSent) return;
+        if (!Number.isInteger(this.statusCode) || this.statusCode < 200 || this.statusCode > 599) {
+            throw new RangeError(`Invalid final HTTP/3 status code: ${this.statusCode}`);
+        }
+        this.suppressBody = this.method === 'HEAD' || [204, 205, 304].includes(this.statusCode);
+        if (this.quicStream.sendHeaders(this.getWireHeaders(this.headers), { terminal: this.suppressBody }) === false) {
+            throw new Error('Native QUIC refused response headers.');
+        }
         this.headersSent = true;
     }
 
     _write(chunk, _encoding, callback) {
-        if (this.suppressBody) return callback();
-        this.flushHeaders();
-        writeQuicChunk(this.quicStream.writer, chunk).then(() => callback(), callback);
+        try {
+            this.flushHeaders();
+            if (this.suppressBody) return callback();
+            this.quicStream.writer.write(chunk, { signal: this.signal }).then(() => callback(), callback);
+        } catch (error) {
+            callback(error);
+        }
     }
 
     _final(callback) {
         try {
             this.flushHeaders();
             if (this.suppressBody) return callback();
-            this.quicStream.writer.end().then(() => callback(), callback);
+            this.quicStream.writer.end({ signal: this.signal }).then(() => callback(), callback);
         } catch (error) {
             callback(error);
         }
     }
 
     _destroy(error, callback) {
-        if (error) this.quicStream.destroy?.(error);
+        try {
+            if (!this.writableFinished && !this.quicStream.destroyed) {
+                this.quicStream.destroy(error, this.signal.aborted ? { code: H3_REQUEST_CANCELLED } : undefined);
+            }
+        } catch (destroyError) {
+            error ??= destroyError;
+        }
         callback(error);
     }
 }
 
-async function writeQuicChunk(writer, chunk) {
-    const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    while (!writer.writeSync(bytes)) {
-        const { ondrain } = await import(/* webpackIgnore: true */ 'node:stream/iter');
-        const drain = ondrain(writer);
-        if (!drain) throw new Error('Native QUIC stream closed while waiting for write capacity.');
-        await drain;
+const H3_NO_ERROR = 0x100n;
+const H3_REQUEST_CANCELLED = 0x10cn;
+const H3_MESSAGE_ERROR = 0x10en;
+const requestPseudoHeaders = new Set([':authority', ':method', ':scheme', ':path', ':protocol']);
+const singletonRequestHeaders = new Set(['host', 'authorization', 'content-length', 'content-type', 'x-api-key']);
+
+function parseHttp3Request(headers) {
+    if (!headers || typeof headers !== 'object') return;
+    const requestHeaders = Object.create(null);
+    for (const [name, value] of Object.entries(headers)) {
+        if (name.startsWith(':')) {
+            if (!requestPseudoHeaders.has(name) || typeof value !== 'string') return;
+            continue;
+        }
+        const values = Array.isArray(value) ? value : [value];
+        if (!fieldName.test(name) || name !== name.toLowerCase() || !values.length ||
+            values.some(item => typeof item !== 'string' || /[\x00-\x08\x0a-\x1f\x7f]|^[ \t]|[ \t]$/.test(item))) return;
+        if (http2ForbiddenHeaders.has(name) && !(name === 'te' && values.length === 1 && values[0].toLowerCase() === 'trailers')) return;
+        if (singletonRequestHeaders.has(name) && Array.isArray(value)) return;
+        requestHeaders[name] = name === 'cookie' ? values.join('; ') : values.join(', ');
+    }
+
+    const method = headers[':method'];
+    const authority = headers[':authority'] ?? requestHeaders.host;
+    const origin = parseAuthority(authority);
+    const path = headers[':path'];
+    const scheme = headers[':scheme'];
+    const protocol = headers[':protocol'];
+    if (!origin || typeof method !== 'string' || !fieldName.test(method) ||
+        (requestHeaders.host !== undefined && !sameAuthority(authority, requestHeaders.host)) ||
+        (requestHeaders['content-length'] !== undefined && !/^\d+$/.test(requestHeaders['content-length']))) return;
+    if (method === 'CONNECT' && protocol === undefined) {
+        if (!headers[':authority'] || !origin.explicitPort || path !== undefined || scheme !== undefined) return;
+    } else {
+        if (protocol !== undefined && (method !== 'CONNECT' || !fieldName.test(protocol) || !headers[':authority'])) return;
+        if (scheme !== 'https' || typeof path !== 'string' ||
+            !(method === 'OPTIONS' && path === '*' || path.startsWith('/') &&
+                !/[\x00-\x20\x7f#\\]/.test(path) && !/%(?![a-f0-9]{2})/i.test(path))) return;
+    }
+    requestHeaders.host = authority;
+    return { method, path, authority, requestHeaders };
+}
+
+export async function handleHttp3Request(server, stream, headers = stream?.headers, supportsOrigin) {
+    const request = parseHttp3Request(headers);
+    if (!request) {
+        stream.closed?.catch(() => {});
+        stream.destroy(new Error('Malformed HTTP/3 request headers.'), { code: H3_MESSAGE_ERROR });
+        return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    const res = new Http3Response(stream, request.method, signal);
+    const abort = error => {
+        if (res.writableFinished || signal.aborted) return;
+        const reason = error instanceof Error ? error : new Error('Native QUIC request terminated.');
+        controller.abort(reason);
+        if (!res.destroyed) res.destroy(reason);
+    };
+    stream.onerror = abort;
+    stream.onreset = abort;
+    stream.onstopsending = abort;
+    stream.closed?.then(() => abort(), abort);
+    let requestBodyEnded = false;
+    res.once('finish', () => {
+        if (!requestBodyEnded && !stream.destroyed) stream.stopSending?.(H3_NO_ERROR);
+    });
+    const completed = finished(res, { cleanup: true });
+
+    const handling = Promise.resolve().then(async () => {
+        if (signal.aborted) return;
+        if (stream.early || request.requestHeaders['early-data'] !== undefined) return res.writeHead(425).end();
+        if (request.method === 'CONNECT') return res.writeHead(501).end();
+        if (supportsOrigin && !supportsOrigin(request.authority)) return res.writeHead(421).end();
+        const req = {
+            url: request.path,
+            method: request.method,
+            headers: request.requestHeaders,
+            httpVersion: '3.0',
+            httpVersionMajor: 3,
+            socket: { encrypted: true, alpnProtocol: 'h3' },
+            signal,
+            async *[Symbol.asyncIterator]() {
+                for await (const batch of stream) {
+                    signal.throwIfAborted();
+                    for (const chunk of batch) yield asBuffer(chunk);
+                }
+                requestBodyEnded = true;
+            }
+        };
+        await handleRequest(server, req, res);
+    }).catch(error => {
+        if (res.destroyed) return;
+        if (!res.headersSent) res.writeHead(500).end();
+        else res.destroy(error);
+    }).finally(() => { if (!res.writableEnded && !res.destroyed) res.end(); });
+    try {
+        await Promise.all([completed, handling]);
+    } catch (error) {
+        if (!signal.aborted) throw error;
     }
 }
 
-export async function handleHttp3Request(server, stream, headers = stream?.headers) {
-    const authority = headers?.[':authority'] || headers?.host;
-    const path = headers?.[':path'] || '/';
-    const controller = new AbortController();
-    const requestHeaders = {};
-    for (const [name, value] of Object.entries(headers || {})) {
-        if (name.startsWith(':')) continue;
-        requestHeaders[name.toLowerCase()] = value;
-    }
-    if (authority) requestHeaders.host = authority;
-
-    const req = {
-        url: path,
-        method: headers?.[':method'] || 'GET',
-        headers: requestHeaders,
-        httpVersion: '3.0',
-        httpVersionMajor: 3,
-        socket: { encrypted: true, alpnProtocol: 'h3' },
-        signal: controller.signal,
-        async *[Symbol.asyncIterator]() {
-            for await (const batch of stream) {
-                for (const chunk of batch) yield Buffer.from(chunk);
-            }
-        }
-    };
-    const res = new Http3Response(stream, req.method);
-    const abort = error => controller.abort(error);
-    stream.onerror = abort;
-    stream.onreset = abort;
-    const completed = finished(res);
-    const requestHandler = req.method === 'CONNECT'
-        ? Promise.resolve().then(() => {
-            res.writeHead(501, { 'Content-Type': 'text/plain; charset=utf-8' });
-            res.end('HTTP/3 CONNECT is not supported by this server.');
-        })
-        : !authority || !headers?.[':method'] || !headers?.[':path']
-            ? Promise.resolve().then(() => {
-                res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-                res.end('Invalid HTTP/3 request headers.');
-            })
-            : handleRequest(server, req, res);
-    const handling = requestHandler
-        .catch(error => {
-            if (!res.headersSent) {
-                res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-                res.end('Internal Server Error');
-            } else if (!res.writableEnded) {
-                res.destroy(error);
-            }
-        })
-        .finally(() => { if (!res.writableEnded) res.end(); });
-    await Promise.all([completed, handling]);
+function asBuffer(chunk) {
+    if (Buffer.isBuffer(chunk)) return chunk;
+    if (ArrayBuffer.isView(chunk)) return Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    return Buffer.from(chunk);
 }
 
 /**
@@ -394,6 +598,7 @@ async function handleRequest(server, req, res) {
     try {
         const rawUrl = req.url || '/';
         const [reqPath] = rawUrl.split('?');
+        if (req.headers['early-data'] !== undefined) return res.writeHead(425).end();
 
         if (
             !reqPath.startsWith('/.well-known/acme-challenge/') &&
@@ -420,8 +625,11 @@ async function handleRequest(server, req, res) {
             return handleTransport(server, req, res);
         }
 
+        req.signal?.throwIfAborted();
+        if (res.destroyed) return;
         const url = new URL(rawUrl, `https://${req.headers.host || 'localhost'}`);
         const rawBody = req.rawBody ?? (req.method === 'GET' || req.method === 'HEAD' ? undefined : await readRequestBody(req));
+        req.signal?.throwIfAborted();
         if (rawBody !== undefined) req.rawBody = rawBody;
         return server.files.send(req, res, {
             pathname: reqPath,
@@ -433,6 +641,7 @@ async function handleRequest(server, req, res) {
             rawBody
         });
     } catch (error) {
+        if (res.destroyed || req.signal?.aborted) return;
         console.error('[@cocreate/http] Edge request routing error:', error);
         if (!res.headersSent) {
             res.writeHead(500, { 'Content-Type': 'text/plain' });
@@ -443,18 +652,17 @@ async function handleRequest(server, req, res) {
 
 async function readRequestBody(req) {
     const chunks = [];
-    for await (const chunk of req) chunks.push(Buffer.from(chunk));
-    return Buffer.concat(chunks);
+    for await (const chunk of req) chunks.push(asBuffer(chunk));
+    return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 }
 
 async function handleTransport(server, req, res) {
     let payload;
-    let responseUuid;
     try {
         const chunks = [];
         let size = 0;
         for await (const chunk of req) {
-            const buffer = Buffer.from(chunk);
+            const buffer = asBuffer(chunk);
             size += buffer.length;
             if (size > 1024 * 1024) {
                 return sendJson(res, 413, { error: 'Request body exceeds 1 MiB.' });
@@ -516,37 +724,50 @@ async function handleTransport(server, req, res) {
             throw Object.assign(new Error('Operation is not authorized.'), { code: 'AUTHORIZATION_DENIED' });
         request.uuid = payload.uuid;
 
+        if (res.destroyed || res.writableEnded || req.signal?.aborted) return;
         if (server.responseListeners.has(request.uuid)) {
             return sendJson(res, 409, { error: 'A request with this UUID is already being handled.' });
         }
 
+        let complete;
+        const response = new Promise(resolve => { complete = resolve; });
+        const unregister = () => {
+            if (server.responseListeners.get(request.uuid) === respond) server.responseListeners.delete(request.uuid);
+            complete();
+        };
+        const respond = result => {
+            try {
+                const failed = result?.success === false || hasErrors(result?.error);
+                sendJson(res, failed ? 400 : 200, result);
+            } finally {
+                unregister();
+            }
+        };
+        server.responseListeners.set(request.uuid, respond);
+        res.once('close', unregister);
+        const dispatch = async () => {
+            try {
+                const { emitted, result } = await dispatchPayload(server, request);
+                if (!emitted && server.responseListeners.get(request.uuid) === respond) {
+                    const envelope = result && typeof result === 'object'
+                        ? { ...request, ...result, uuid: request.uuid }
+                        : { ...request, ...(result === undefined ? {} : { result }) };
+                    await server.send(envelope);
+                }
+            } catch (error) {
+                if (server.responseListeners.get(request.uuid) === respond) {
+                    await server.send({ ...request, success: false, error: error.message });
+                }
+            }
+        };
         try {
-            const response = new Promise(resolve => {
-                server.responseListeners.set(request.uuid, result => {
-                    const failed = result?.success === false || hasErrors(result?.error);
-                    sendJson(res, failed ? 400 : 200, result);
-                    resolve(result);
-                });
-            });
-            responseUuid = request.uuid;
-            res.once('close', () => server.responseListeners.delete(request.uuid));
-
-            const dispatch = await dispatchPayload(server, request);
-            if (!dispatch.emitted && server.responseListeners.has(request.uuid)) {
-                const result = dispatch.result && typeof dispatch.result === 'object'
-                    ? { ...request, ...dispatch.result, uuid: request.uuid }
-                    : { ...request, ...(dispatch.result === undefined ? {} : { result: dispatch.result }) };
-                await server.send(result);
-            }
-            await response;
-        } catch (error) {
-            if (server.responseListeners.has(request.uuid)) {
-                await server.send({ ...request, success: false, error: error.message });
-            }
+            await Promise.race([response, dispatch().then(() => response)]);
+        } finally {
+            unregister();
+            res.off?.('close', unregister);
         }
     } catch (error) {
-        if (responseUuid) server.responseListeners.delete(responseUuid);
-        if (res.writableEnded) return;
+        if (res.writableEnded || res.destroyed || req.signal?.aborted) return;
         if (error.code === 'AUTHORIZATION_DENIED') {
             return sendJson(res, 403, { error: error.message });
         }
@@ -596,7 +817,7 @@ function hasErrors(error) {
 }
 
 function sendJson(res, status, body, headers = {}) {
-    if (res.writableEnded) return;
+    if (res.writableEnded || res.destroyed) return;
     res.writeHead(status, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
