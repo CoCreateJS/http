@@ -1,7 +1,7 @@
 {
   "name": "@cocreate/http",
   "displayName": "CoCreate HTTP",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Composable Node.js HTTP and HTTP/2 server transport for CoCreate, with HTTP/1.1 compatibility, normalized request routing to authenticated API operations, WebSocket upgrades, pathname-based file handling, and optional HTTP/3 streams through QUIC.",
   "keywords": [
     "javascript",

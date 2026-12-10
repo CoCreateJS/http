@@ -1,3 +1,10 @@
+## [1.0.1](https://github.com/CoCreateJS/http/compare/v1.0.0...v1.0.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* update dependencies and release automation ([00efde8](https://github.com/CoCreateJS/http/commit/00efde8a13dcd7d539b18b7e5109735331803bdf))
+
 # 1.0.0 (2026-12-10)
 
 
