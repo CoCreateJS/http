@@ -696,18 +696,24 @@ async function handleTransport(server, req, res) {
         payload.host = host;
         payload.clientId ??= req.headers['x-cocreate-client-id'];
         delete payload.token;
+        delete payload.authenticated;
+        delete payload.apiKey;
         if (token && server.authenticate?.execute) {
             try {
                 await server.authenticate.execute(payload, token);
             } catch { delete payload.userId; /* Invalid sessions remain anonymous. */ }
         } else delete payload.userId;
         const userId = payload.userId;
+        const authenticated = payload.authenticated === true;
+        const exchangedApiKey = authenticated ? payload.apiKey : undefined;
+        delete payload.authenticated;
+        delete payload.apiKey;
 
         const apiKeyHeader = req.headers['x-api-key'];
         if (bearer && apiKeyHeader && bearer !== apiKeyHeader && !userId) {
             return sendJson(res, 401, { error: 'Conflicting API keys were provided.' });
         }
-        const apiKey = apiKeyHeader || (userId ? undefined : bearer);
+        const apiKey = apiKeyHeader || exchangedApiKey || (userId || authenticated ? undefined : bearer);
         if (apiKey !== undefined && (typeof apiKey !== 'string' || !apiKey.trim())) {
             return sendJson(res, 401, { error: 'A valid API key is required.' });
         }
@@ -738,7 +744,10 @@ async function handleTransport(server, req, res) {
         const respond = result => {
             try {
                 const failed = result?.success === false || hasErrors(result?.error);
-                sendJson(res, failed ? 400 : 200, result);
+                const response = exchangedApiKey && result && typeof result === 'object'
+                    ? { ...result, apiKey: exchangedApiKey }
+                    : result;
+                sendJson(res, failed ? 400 : 200, response);
             } finally {
                 unregister();
             }
