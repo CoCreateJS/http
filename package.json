@@ -18,20 +18,36 @@
     "api-transport",
     "file-serving"
   ],
-  "publishConfig": { "access": "public" },
-  "repository": { "type": "git", "url": "git+https://github.com/CoCreateJS/http.git" },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CoCreateJS/http.git"
+  },
   "author": "CoCreate LLC",
   "license": "AGPL-3.0",
-  "bugs": { "url": "https://github.com/CoCreateJS/http/issues" },
+  "bugs": {
+    "url": "https://github.com/CoCreateJS/http/issues"
+  },
   "homepage": "https://CoCreateJS.com/docs/http",
   "type": "module",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "main": "./src/index.js",
-  "exports": { ".": "./src/index.js" },
+  "exports": {
+    ".": "./src/index.js"
+  },
   "scripts": {
     "build": "NODE_ENV=production webpack --config webpack.config.js",
     "test": "node --test test/*.test.js"
   },
-  "dependencies": { "@cocreate/utils": "^2.0.3" },
-  "devDependencies": { "webpack": "^5.101.3", "webpack-cli": "^6.0.1" }
+  "dependencies": {
+    "@cocreate/utils": "^3.0.0"
+  },
+  "devDependencies": {
+    "webpack": "^5.101.3",
+    "webpack-cli": "^6.0.1"
+  }
 }
