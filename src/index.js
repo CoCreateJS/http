@@ -707,15 +707,15 @@ async function handleTransport(server, req, res) {
         if (bearer && apiKeyHeader && bearer !== apiKeyHeader && !userId) {
             return sendJson(res, 401, { error: 'Conflicting API keys were provided.' });
         }
-        const apikey = apiKeyHeader || (userId ? undefined : bearer);
-        if (apikey !== undefined && (typeof apikey !== 'string' || !apikey.trim())) {
+        const apiKey = apiKeyHeader || (userId ? undefined : bearer);
+        if (apiKey !== undefined && (typeof apiKey !== 'string' || !apiKey.trim())) {
             return sendJson(res, 401, { error: 'A valid API key is required.' });
         }
 
         const authorizationPayload = { ...payload };
         delete authorizationPayload.authorize;
-        delete authorizationPayload.apikey;
-        if (apikey) authorizationPayload.apikey = apikey;
+        delete authorizationPayload.apiKey;
+        if (apiKey) authorizationPayload.apiKey = apiKey;
         if (userId) authorizationPayload.userId = userId;
         else delete authorizationPayload.userId;
 
