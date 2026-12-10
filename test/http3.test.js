@@ -385,20 +385,24 @@ test('native HTTP/3 adapter streams concurrent requests on one connection', { ti
     const listener = server.quic[0];
     await listener.start({ port, address: '127.0.0.1' });
     t.after(() => listener.stop({ gracePeriodMs: 0 }));
-    const session = await native.connect(listener.address, { servername: 'localhost', ca: Buffer.from(cert) });
+    const session = await native.connect(listener.address, {
+        servername: 'localhost', ca: Buffer.from(cert), alpn: 'h3'
+    });
     try {
         await session.opened;
         const roundTrip = async (method, body, extraHeaders) => {
-            const stream = session.createBidirectionalStream({
-                headers: {
-                    ':method': method, ':scheme': 'https', ':path': '/test', ':authority': `localhost:${port}`,
-                    ...extraHeaders
-                },
-                body
+            let responseHeaders;
+            const stream = await session.createBidirectionalStream({
+                onheaders(headers) { responseHeaders = headers; }
             });
+            if (body !== undefined) stream.setBody(body);
+            stream.sendHeaders({
+                ':method': method, ':scheme': 'https', ':path': '/test', ':authority': `localhost:${port}`,
+                ...extraHeaders
+            }, { terminal: body === undefined });
             const received = [];
             for await (const batch of stream) for (const chunk of batch) received.push(Buffer.from(chunk));
-            return { status: stream.headers[':status'], body: Buffer.concat(received) };
+            return { status: responseHeaders?.[':status'], body: Buffer.concat(received) };
         };
         await Promise.all([17, 213].map(async value => {
             const expected = Buffer.alloc(512 * 1024, value);
@@ -416,15 +420,21 @@ test('native HTTP/3 adapter streams concurrent requests on one connection', { ti
     }
 
     const probe = async (hostname, certificate) => {
-        const peer = await native.connect(listener.address, { servername: hostname, ca: Buffer.from(certificate) });
+        const peer = await native.connect(listener.address, {
+            servername: hostname, ca: Buffer.from(certificate), alpn: 'h3'
+        });
         try {
             await peer.opened;
-            const stream = peer.createBidirectionalStream({ headers: {
+            let responseHeaders;
+            const stream = await peer.createBidirectionalStream({
+                onheaders(headers) { responseHeaders = headers; }
+            });
+            stream.sendHeaders({
                 ':method': 'GET', ':scheme': 'https', ':path': '/test', ':authority': `${hostname}:${port}`
-            } });
+            }, { terminal: true });
             const chunks = [];
             for await (const batch of stream) for (const chunk of batch) chunks.push(Buffer.from(chunk));
-            assert.equal(stream.headers[':status'], 200);
+            assert.equal(responseHeaders[':status'], 200);
             assert.equal(Buffer.concat(chunks).toString(), 'native HTTP/3');
         } finally {
             await peer.close();
