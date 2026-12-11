@@ -141,6 +141,12 @@ async function init(server) {
             console.error('[@cocreate/http] HTTP/3 listener is unavailable:', error.message);
         }
     }
+    // Native listeners are needed only where TCP does not own the port.
+    http.nativeListeners = () => Object.entries(http)
+        .filter(([key, listener]) => /^\d+$/.test(key) && typeof listener?.listen === 'function')
+        .filter(([key]) => Number(key) === server.workerHttpsPort ||
+            !server.tcp?.[key] || server.tcp.config?.enabled === false)
+        .map(([key, listener]) => [Number(key), listener]);
     return http;
 }
 
