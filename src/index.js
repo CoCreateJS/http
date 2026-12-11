@@ -796,6 +796,21 @@ async function handleTransport(server, req, res) {
             return sendJson(res, 401, { error: 'A valid API key is required.' });
         }
 
+        if (payload.execute === 'connect') {
+            if (!authenticated) {
+                return sendJson(res, 401, {
+                    execute: 'connect', uuid: payload.uuid, success: false,
+                    error: 'Authentication failed.'
+                });
+            }
+            res.setHeader('Cache-Control', 'no-store');
+            return sendJson(res, 200, {
+                execute: 'connect', uuid: payload.uuid, success: true,
+                ...(userId !== undefined ? { userId } : {}),
+                ...(exchangedApiKey ? { apiKey: exchangedApiKey } : {})
+            });
+        }
+
         const authorizationPayload = { ...payload };
         delete authorizationPayload.authorize;
         delete authorizationPayload.apiKey;
