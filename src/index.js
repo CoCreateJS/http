@@ -70,9 +70,15 @@ async function init(server) {
     const isWorker = server.isWorker ?? true;
     const isPrimary = server.isPrimary ?? true;
     const ports = server.config?.get?.('ports') || {};
+    const config = { enabled: true, ...server.config?.get?.('http') };
+    const enabled = isWorker && config.enabled !== false;
+    let cordoned = false;
+    const rejectRequest = res => res.writeHead(503).end();
     let http3Identities = new Map();
     const http = {
+        config, enabled,
         createServer(port, secure = false) {
+            if (!enabled) throw new Error('HTTP is disabled.');
             const serverPort = Number(port);
             if (!Number.isInteger(serverPort) || serverPort < 0 || serverPort > 65535) {
                 throw new RangeError(`Invalid HTTP server port: ${port}`);
@@ -89,6 +95,7 @@ async function init(server) {
                     allowHTTP1: true
                 }, (req, res) => {
                     if (req.httpVersionMajor === 2) adaptHttp2Request(req, res);
+                    if (cordoned) return rejectRequest(res);
                     const authority = req.headers[':authority'] ?? req.headers.host;
                     if (server.quic?.[serverPort]?.listening &&
                         (!req.headers.host || sameAuthority(authority, req.headers.host)) &&
@@ -101,6 +108,7 @@ async function init(server) {
                     return handleRequest(server, req, res);
                 })
                 : Http.createServer((req, res) => {
+                    if (cordoned) return rejectRequest(res);
                     const requestUrl = req.url || '/';
                     if (requestUrl.startsWith('/.well-known/acme-challenge/')) {
                         return handleRequest(server, req, res);
@@ -112,6 +120,14 @@ async function init(server) {
                     res.writeHead(301, { Location: `https://${host}${portSuffix}${requestUrl}` });
                     res.end();
                 });
+            const emit = listener.emit;
+            listener.emit = function (event, ...args) {
+                if (event === 'upgrade' && cordoned) {
+                    args[1].end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+                    return true;
+                }
+                return emit.call(this, event, ...args);
+            };
             listener.port = serverPort;
             listener.secure = Boolean(secure);
             http[serverPort] = listener;
@@ -124,10 +140,10 @@ async function init(server) {
         [Number(ports.http ?? 80), false],
         [Number(ports.https ?? 443), true]
     ];
-    if (isWorker) for (const [port, secure] of configured) http.createServer(port, secure);
+    if (enabled) for (const [port, secure] of configured) http.createServer(port, secure);
     const http3Config = server.config?.get?.('http3') || {};
     const http3Enabled = http3Config.enabled === true || server.config?.get?.('http3.enabled') === true;
-    if (isWorker && http3Enabled && server.quic?.available === true && server.quic?.createServer) {
+    if (enabled && http3Enabled && server.quic?.available === true && server.quic?.createServer) {
         const port = Number(ports.https ?? 443);
         try {
             const { sni, identities } = await loadHttp3Identities(server, http3Config, port);
@@ -135,7 +151,7 @@ async function init(server) {
             const listener = server.quic.createServer(port, { ...options, alpn: 'h3', sni });
             listener.handle({ onheaders: function onheaders(headers) {
                 return handleHttp3Request(server, this, headers,
-                    authority => supportsHttp3Origin(identities, authority, http[port].address()?.port, this.session?.servername));
+                    authority => supportsHttp3Origin(identities, authority, http[port].address()?.port, this.session?.servername), () => cordoned);
             } });
             http3Identities = identities;
             installCertificateRenewalHook(server, identities);
@@ -149,7 +165,6 @@ async function init(server) {
         .filter(([key]) => Number(key) === server.workerHttpsPort ||
             !server.tcp?.[key] || server.tcp.config?.enabled === false)
         .map(([key, listener]) => [Number(key), listener]);
-    let cordoned = false;
     let pending = Promise.resolve();
     const serialize = action => {
         const next = pending.then(action);
@@ -157,7 +172,7 @@ async function init(server) {
         return next;
     };
     const start = () => serialize(async () => {
-        if (!isWorker || cordoned) return;
+        if (!enabled) return;
         if (server.workerId != null || server.isWorker !== undefined) {
             const basePort = Number(server.config?.get?.('ports.workerBase') ?? ports.workerBase ?? 8000);
             const slot = isPrimary ? 0 : Number(server.workerId) - 1;
@@ -188,7 +203,6 @@ async function init(server) {
         }))));
     const onCordon = ({ value }) => {
         cordoned = Boolean(value);
-        return cordoned ? stop() : start();
     };
     http.start = start;
     http.stop = stop;
@@ -583,7 +597,7 @@ function parseHttp3Request(headers) {
     return { method, path, authority, requestHeaders };
 }
 
-export async function handleHttp3Request(server, stream, headers = stream?.headers, supportsOrigin) {
+export async function handleHttp3Request(server, stream, headers = stream?.headers, supportsOrigin, isCordoned) {
     const request = parseHttp3Request(headers);
     if (!request) {
         stream.closed?.catch(() => {});
@@ -611,6 +625,7 @@ export async function handleHttp3Request(server, stream, headers = stream?.heade
 
     const handling = Promise.resolve().then(async () => {
         if (signal.aborted) return;
+        if (isCordoned?.()) return res.writeHead(503).end();
         if (stream.early || request.requestHeaders['early-data'] !== undefined) return res.writeHead(425).end();
         if (request.method === 'CONNECT') return res.writeHead(501).end();
         if (supportsOrigin && !supportsOrigin(request.authority)) return res.writeHead(421).end();
