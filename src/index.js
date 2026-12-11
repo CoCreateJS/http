@@ -751,7 +751,7 @@ async function handleTransport(server, req, res) {
         payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
         if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error();
         if (typeof payload.execute !== 'string' || !payload.execute.trim()) {
-            return sendJson(res, 400, { error: 'A CoCreate payload object with an execute operation is required.' });
+            return sendJson(res, 400, { error: 'execute is required' });
         }
         if (hasDestinationExpression(payload.server) || hasDestinationExpression(payload.worker)) {
             return sendJson(res, 400, { error: 'Destination expressions require server code.' });
