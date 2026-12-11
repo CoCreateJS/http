@@ -67,7 +67,9 @@ function adaptHttp2Request(req, res) {
  * @environment server
  */
 async function init(server) {
-    const ports = server.config.get('ports') || {};
+    const isWorker = server.isWorker ?? true;
+    const isPrimary = server.isPrimary ?? true;
+    const ports = server.config?.get?.('ports') || {};
     let http3Identities = new Map();
     const http = {
         createServer(port, secure = false) {
@@ -122,10 +124,10 @@ async function init(server) {
         [Number(ports.http ?? 80), false],
         [Number(ports.https ?? 443), true]
     ];
-    for (const [port, secure] of configured) http.createServer(port, secure);
-    const http3Config = server.config.get('http3') || {};
-    const http3Enabled = http3Config.enabled === true || server.config.get('http3.enabled') === true;
-    if (http3Enabled && server.quic?.available === true && server.quic?.createServer) {
+    if (isWorker) for (const [port, secure] of configured) http.createServer(port, secure);
+    const http3Config = server.config?.get?.('http3') || {};
+    const http3Enabled = http3Config.enabled === true || server.config?.get?.('http3.enabled') === true;
+    if (isWorker && http3Enabled && server.quic?.available === true && server.quic?.createServer) {
         const port = Number(ports.https ?? 443);
         try {
             const { sni, identities } = await loadHttp3Identities(server, http3Config, port);
@@ -147,6 +149,61 @@ async function init(server) {
         .filter(([key]) => Number(key) === server.workerHttpsPort ||
             !server.tcp?.[key] || server.tcp.config?.enabled === false)
         .map(([key, listener]) => [Number(key), listener]);
+    let cordoned = false;
+    let pending = Promise.resolve();
+    const serialize = action => {
+        const next = pending.then(action);
+        pending = next.catch(() => {});
+        return next;
+    };
+    const start = () => serialize(async () => {
+        if (!isWorker || cordoned) return;
+        if (server.workerId != null || server.isWorker !== undefined) {
+            const basePort = Number(server.config?.get?.('ports.workerBase') ?? ports.workerBase ?? 8000);
+            const slot = isPrimary ? 0 : Number(server.workerId) - 1;
+            const port = basePort + slot;
+            if (!Number.isInteger(basePort) || basePort < 1 || !Number.isInteger(slot) || slot < 0 || port > 65535)
+                throw new RangeError(`Invalid dedicated worker HTTPS port for worker ${server.workerId}.`);
+            if (configured.some(([shared]) => shared === port))
+                throw new Error(`Dedicated worker HTTPS port ${port} collides with a shared HTTP/HTTPS port.`);
+            server.workerHttpsPort = port;
+            http.createServer(port, true);
+        }
+        await Promise.all(http.nativeListeners().map(([port, listener]) => {
+            if (listener.listening) return;
+            return new Promise((resolve, reject) => {
+                const onError = error => { listener.off('listening', onListening); reject(error); };
+                const onListening = () => { listener.off('error', onError); resolve(); };
+                listener.once('error', onError);
+                listener.once('listening', onListening);
+                try { listener.listen(port, listener.options?.address || process.env.BIND_IP || server.bindIp || '0.0.0.0'); }
+                catch (error) { listener.off('error', onError); listener.off('listening', onListening); reject(error); }
+            });
+        }));
+    });
+    const stop = () => serialize(() => Promise.all(http.nativeListeners().filter(([, listener]) => listener.listening)
+        .map(([, listener]) => new Promise((resolve, reject) => {
+            listener.close(error => error ? reject(error) : resolve());
+            server.emit?.('edgeListenerClosing', { listener });
+        }))));
+    const onCordon = ({ value }) => {
+        cordoned = Boolean(value);
+        return cordoned ? stop() : start();
+    };
+    http.start = start;
+    http.stop = stop;
+    server.http = http;
+    if (typeof server.on === 'function') {
+        server.on('state.cordon', onCordon);
+        server.on('server.ready', start);
+    }
+    (server.shutdownHandlers ??= new Set()).add(async () => {
+        cordoned = true;
+        server.off?.('state.cordon', onCordon);
+        server.off?.('server.ready', start);
+        await stop();
+    });
+    if (typeof server.on !== 'function' || (server.isWorker === undefined && server.isPrimary === undefined)) await start();
     return http;
 }
 
