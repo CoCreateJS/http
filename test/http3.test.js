@@ -330,7 +330,7 @@ test('connection termination releases a pending HTTP transport response listener
     const server = {
         responseListeners: new Map(),
         db: { async getOrganization() { return { uuid: 'org' }; } },
-        authorize: { async request(payload) { return { ...payload, authorize: true }; } },
+        authorize: { async request() { return true; } },
         emit() { dispatched.resolve(); return true; }
     };
     const stream = mockStream(JSON.stringify({ execute: 'workflow.run', uuid: 'pending' }));

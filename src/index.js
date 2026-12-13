@@ -818,9 +818,11 @@ async function handleTransport(server, req, res) {
         if (userId) authorizationPayload.userId = userId;
         else delete authorizationPayload.userId;
 
-        const request = await server.authorize.request(authorizationPayload);
-        if (request.authorize !== true)
+        const authorized = await server.authorize.request(authorizationPayload);
+        delete authorizationPayload.apiKey;
+        if (authorized !== true)
             throw Object.assign(new Error('Operation is not authorized.'), { code: 'AUTHORIZATION_DENIED' });
+        const request = authorizationPayload;
         request.uuid = payload.uuid;
 
         if (res.destroyed || res.writableEnded || req.signal?.aborted) return;
