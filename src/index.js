@@ -19,33 +19,33 @@ function filterHttp2Headers(headers) {
     return headers instanceof Map ? new Map(filtered) : Object.fromEntries(filtered);
 }
 
-function adaptHttp2Request(req, res) {
-    const authority = req.authority || req.headers[':authority'];
-    if (authority && !req.headers.host) req.headers.host = authority;
+function adaptHttp2Request(request, response) {
+    const authority = request.authority || request.headers[':authority'];
+    if (authority && !request.headers.host) request.headers.host = authority;
 
-    const setHeader = res.setHeader;
-    res.setHeader = function (name, value) {
+    const setHeader = response.setHeader;
+    response.setHeader = function (name, value) {
         if (http2ForbiddenHeaders.has(String(name).toLowerCase())) return this;
         return setHeader.call(this, name, value);
     };
-    if (typeof res.appendHeader === 'function') {
-        const appendHeader = res.appendHeader;
-        res.appendHeader = function (name, value) {
+    if (typeof response.appendHeader === 'function') {
+        const appendHeader = response.appendHeader;
+        response.appendHeader = function (name, value) {
             if (http2ForbiddenHeaders.has(String(name).toLowerCase())) return this;
             return appendHeader.call(this, name, value);
         };
     }
 
-    const writeHead = res.writeHead;
-    res.writeHead = function (statusCode, statusMessage, headers) {
+    const writeHead = response.writeHead;
+    response.writeHead = function (statusCode, statusMessage, headers) {
         let hasSeparateHeaders = headers !== undefined;
         if (!hasSeparateHeaders && statusMessage && typeof statusMessage === 'object') {
             headers = statusMessage;
             hasSeparateHeaders = true;
             statusMessage = undefined;
         }
-        for (const name of res.getHeaderNames?.() || []) {
-            if (http2ForbiddenHeaders.has(String(name).toLowerCase())) res.removeHeader(name);
+        for (const name of response.getHeaderNames?.() || []) {
+            if (http2ForbiddenHeaders.has(String(name).toLowerCase())) response.removeHeader(name);
         }
         if (hasSeparateHeaders) headers = filterHttp2Headers(headers);
         if (hasSeparateHeaders) {
@@ -73,7 +73,7 @@ async function init(server) {
     const config = { enabled: true, ...server.config?.get?.('http') };
     const enabled = isWorker && config.enabled !== false;
     let cordoned = false;
-    const rejectRequest = res => res.writeHead(503).end();
+    const rejectRequest = response => response.writeHead(503).end();
     let http3Identities = new Map();
     const http = {
         config, enabled,
@@ -93,32 +93,29 @@ async function init(server) {
                 ? createSecureServer({
                     ...server.tls.createHttpsOptions(server),
                     allowHTTP1: true
-                }, (req, res) => {
-                    if (req.httpVersionMajor === 2) adaptHttp2Request(req, res);
-                    if (cordoned) return rejectRequest(res);
-                    const authority = req.headers[':authority'] ?? req.headers.host;
+                }, (request, response) => {
+                    if (request.httpVersionMajor === 2) adaptHttp2Request(request, response);
+                    if (cordoned) return rejectRequest(response);
+                    const authority = request.headers[':authority'] ?? request.headers.host;
                     if (server.quic?.[serverPort]?.listening &&
-                        (!req.headers.host || sameAuthority(authority, req.headers.host)) &&
+                        (!request.headers.host || sameAuthority(authority, request.headers.host)) &&
                         supportsHttp3Origin(http3Identities, authority, listener.address()?.port)) {
                         const quicPort = server.quic[serverPort].port ?? serverPort;
-                        res.setHeader('Alt-Svc', `h3=":${quicPort}"; ma=86400`);
+                        response.setHeader('Alt-Svc', `h3=":${quicPort}"; ma=86400`);
                     } else {
-                        res.setHeader?.('Alt-Svc', 'clear');
+                        response.setHeader?.('Alt-Svc', 'clear');
                     }
-                    return handleRequest(server, req, res);
+                    return handleRequest(server, request, response);
                 })
-                : Http.createServer((req, res) => {
-                    if (cordoned) return rejectRequest(res);
-                    const requestUrl = req.url || '/';
-                    if (requestUrl.startsWith('/.well-known/acme-challenge/')) {
-                        return handleRequest(server, req, res);
-                    }
-                    const rawHost = req.headers.host || 'localhost';
+                : Http.createServer((request, response) => {
+                    if (cordoned) return rejectRequest(response);
+                    const requestTarget = request.url || '/';
+                    const rawHost = request.headers.host || 'localhost';
                     const host = rawHost.split(':')[0];
                     const httpsPort = Number(ports.https ?? 443);
                     const portSuffix = httpsPort !== 443 ? `:${httpsPort}` : '';
-                    res.writeHead(301, { Location: `https://${host}${portSuffix}${requestUrl}` });
-                    res.end();
+                    response.writeHead(301, { Location: `https://${host}${portSuffix}${requestTarget}` });
+                    response.end();
                 });
             const emit = listener.emit;
             listener.emit = function (event, ...args) {
@@ -299,9 +296,9 @@ async function resolveHttp3Identity(server, host, organizationId) {
         throw new Error('CoCreate TLS certificate management is unavailable.');
     }
     let orgId = organizationId || server.organizationId;
-    if (!orgId && typeof server.db?.getOrganization === 'function') {
-        const organization = await server.db.getOrganization({ host });
-        orgId = organization?.uuid;
+    if (!orgId && typeof server.db?.getOrganizationId === 'function') {
+        try { orgId = await server.db.getOrganizationId({ host }); }
+        catch { /* Preserve the existing best-effort certificate lookup. */ }
     }
     const credentials = await server.tls.checkCertificate(host, orgId);
     if (!credentials?.valid || !credentials.cert || !credentials.key) {
@@ -598,41 +595,41 @@ function parseHttp3Request(headers) {
 }
 
 export async function handleHttp3Request(server, stream, headers = stream?.headers, supportsOrigin, isCordoned) {
-    const request = parseHttp3Request(headers);
-    if (!request) {
+    const parsedRequest = parseHttp3Request(headers);
+    if (!parsedRequest) {
         stream.closed?.catch(() => {});
         stream.destroy(new Error('Malformed HTTP/3 request headers.'), { code: H3_MESSAGE_ERROR });
         return;
     }
     const controller = new AbortController();
     const { signal } = controller;
-    const res = new Http3Response(stream, request.method, signal);
+    const response = new Http3Response(stream, parsedRequest.method, signal);
     const abort = error => {
-        if (res.writableFinished || signal.aborted) return;
+        if (response.writableFinished || signal.aborted) return;
         const reason = error instanceof Error ? error : new Error('Native QUIC request terminated.');
         controller.abort(reason);
-        if (!res.destroyed) res.destroy(reason);
+        if (!response.destroyed) response.destroy(reason);
     };
     stream.onerror = abort;
     stream.onreset = abort;
     stream.onstopsending = abort;
     stream.closed?.then(() => abort(), abort);
     let requestBodyEnded = false;
-    res.once('finish', () => {
+    response.once('finish', () => {
         if (!requestBodyEnded && !stream.destroyed) stream.stopSending?.(H3_NO_ERROR);
     });
-    const completed = finished(res, { cleanup: true });
+    const completed = finished(response, { cleanup: true });
 
     const handling = Promise.resolve().then(async () => {
         if (signal.aborted) return;
-        if (isCordoned?.()) return res.writeHead(503).end();
-        if (stream.early || request.requestHeaders['early-data'] !== undefined) return res.writeHead(425).end();
-        if (request.method === 'CONNECT') return res.writeHead(501).end();
-        if (supportsOrigin && !supportsOrigin(request.authority)) return res.writeHead(421).end();
-        const req = {
-            url: request.path,
-            method: request.method,
-            headers: request.requestHeaders,
+        if (isCordoned?.()) return response.writeHead(503).end();
+        if (stream.early || parsedRequest.requestHeaders['early-data'] !== undefined) return response.writeHead(425).end();
+        if (parsedRequest.method === 'CONNECT') return response.writeHead(501).end();
+        if (supportsOrigin && !supportsOrigin(parsedRequest.authority)) return response.writeHead(421).end();
+        const request = {
+            url: parsedRequest.path,
+            method: parsedRequest.method,
+            headers: parsedRequest.requestHeaders,
             httpVersion: '3.0',
             httpVersionMajor: 3,
             socket: { encrypted: true, alpnProtocol: 'h3' },
@@ -645,12 +642,12 @@ export async function handleHttp3Request(server, stream, headers = stream?.heade
                 requestBodyEnded = true;
             }
         };
-        await handleRequest(server, req, res);
+        await handleRequest(server, request, response);
     }).catch(error => {
-        if (res.destroyed) return;
-        if (!res.headersSent) res.writeHead(500).end();
-        else res.destroy(error);
-    }).finally(() => { if (!res.writableEnded && !res.destroyed) res.end(); });
+        if (response.destroyed) return;
+        if (!response.headersSent) response.writeHead(500).end();
+        else response.destroy(error);
+    }).finally(() => { if (!response.writableEnded && !response.destroyed) response.end(); });
     try {
         await Promise.all([completed, handling]);
     } catch (error) {
@@ -667,29 +664,28 @@ function asBuffer(chunk) {
 /**
  * Handles inbound HTTP requests at the server edge.
  * @param {object} server - CoCreate server instance.
- * @param {import('node:http').IncomingMessage} req - Incoming HTTP request.
- * @param {import('node:http').ServerResponse} res - HTTP response.
+ * @param {import('node:http').IncomingMessage} request - Incoming HTTP request.
+ * @param {import('node:http').ServerResponse} response - HTTP response.
  * @returns {Promise<void>}
  * @environment server
  */
-async function handleRequest(server, req, res) {
+async function handleRequest(server, request, response) {
     try {
-        const rawUrl = req.url || '/';
-        const [reqPath] = rawUrl.split('?');
-        if (req.headers['early-data'] !== undefined) return res.writeHead(425).end();
+        const rawUrl = request.url || '/';
+        if (request.headers['early-data'] !== undefined) return response.writeHead(425).end();
+        const protocol = request.headers[':scheme'] || (request.socket?.encrypted ? 'https' : 'http');
+        const requestUrl = new URL(rawUrl, `${protocol}://${request.headers.host || 'localhost'}`);
+        const pathname = requestUrl.pathname;
 
-        if (
-            !reqPath.startsWith('/.well-known/acme-challenge/') &&
-            server.tls?.checkOrganizationAccess
-        ) {
-            const access = await server.tls.checkOrganizationAccess(req.headers.host);
+        if (server.tls?.checkOrganizationAccess) {
+            const access = await server.tls.checkOrganizationAccess(request.headers.host);
             if (access.allowed === false) {
-                res.writeHead(402, {
+                response.writeHead(402, {
                     'Content-Type': 'application/json; charset=utf-8',
                     'Cache-Control': 'no-store',
                     'Account-Balance': 'false'
                 });
-                res.end(JSON.stringify({
+                response.end(JSON.stringify({
                     error: 'Organization balance depleted',
                     organizationBalance: false,
                     balance: access.balance,
@@ -699,80 +695,77 @@ async function handleRequest(server, req, res) {
             }
         }
 
-        if (reqPath === '/' && req.method === 'POST') {
-            return handleTransport(server, req, res);
+        if (pathname === '/' && request.method === 'POST') {
+            return handleTransport(server, request, response, requestUrl);
         }
 
-        req.signal?.throwIfAborted();
-        if (res.destroyed) return;
-        const url = new URL(rawUrl, `https://${req.headers.host || 'localhost'}`);
-        const rawBody = req.rawBody ?? (req.method === 'GET' || req.method === 'HEAD' ? undefined : await readRequestBody(req));
-        req.signal?.throwIfAborted();
-        if (rawBody !== undefined) req.rawBody = rawBody;
-        return server.files.send(req, res, {
-            pathname: reqPath,
-            method: req.method,
-            headers: req.headers,
-            query: Object.fromEntries(url.searchParams),
-            searchParams: url.searchParams,
-            payload: req.body ?? req.payload,
-            rawBody
-        });
-    } catch (error) {
-        if (res.destroyed || req.signal?.aborted) return;
-        console.error('[@cocreate/http] Edge request routing error:', error);
-        if (!res.headersSent) {
-            res.writeHead(500, { 'Content-Type': 'text/plain' });
+        request.signal?.throwIfAborted();
+        if (response.destroyed) return;
+        if (request.rawBody === undefined && request.method !== 'GET' && request.method !== 'HEAD') {
+            request.rawBody = await readRequestBody(request);
         }
-        res.end('Internal Error: Request routing failed');
+        request.signal?.throwIfAborted();
+        return server.files.send(request, response, requestUrl);
+    } catch (error) {
+        if (response.destroyed || request.signal?.aborted) return;
+        console.error('[@cocreate/http] Edge request routing error:', error);
+        if (!response.headersSent) {
+            response.writeHead(500, { 'Content-Type': 'text/plain' });
+        }
+        response.end('Internal Error: Request routing failed');
     }
 }
 
-async function readRequestBody(req) {
+async function readRequestBody(request) {
     const chunks = [];
-    for await (const chunk of req) chunks.push(asBuffer(chunk));
+    for await (const chunk of request) chunks.push(asBuffer(chunk));
     return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
 }
 
-async function handleTransport(server, req, res) {
+async function handleTransport(server, request, response, requestUrl) {
     let payload;
     try {
         const chunks = [];
         let size = 0;
-        for await (const chunk of req) {
+        for await (const chunk of request) {
             const buffer = asBuffer(chunk);
             size += buffer.length;
             if (size > 1024 * 1024) {
-                return sendJson(res, 413, { error: 'Request body exceeds 1 MiB.' });
+                return sendJson(response, 413, { error: 'Request body exceeds 1 MiB.' });
             }
             chunks.push(buffer);
         }
 
-        payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        request.rawBody = Buffer.concat(chunks);
+        payload = JSON.parse(request.rawBody.toString('utf8'));
         if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw new Error();
         if (typeof payload.execute !== 'string' || !payload.execute.trim()) {
-            return sendJson(res, 400, { error: 'execute is required' });
+            return sendJson(response, 400, { error: 'execute is required' });
         }
         if (hasDestinationExpression(payload.server) || hasDestinationExpression(payload.worker)) {
-            return sendJson(res, 400, { error: 'Destination expressions require server code.' });
+            return sendJson(response, 400, { error: 'Destination expressions require server code.' });
         }
         payload.uuid ||= uuid();
     } catch {
-        return sendJson(res, 400, { error: 'A valid JSON CoCreate payload is required.' });
+        return sendJson(response, 400, { error: 'A valid JSON CoCreate payload is required.' });
     }
 
     try {
-        const host = new URL(`https://${req.headers.host}`).hostname;
-        const organization = await server.db.getOrganization({ host });
-        if (!organization?.uuid || organization.error) {
-            return sendJson(res, 404, { error: 'Organization not found for this host.' });
+        const host = requestUrl.hostname;
+        let organizationId;
+        try { organizationId = await server.db.getOrganizationId({ host }); }
+        catch {
+            return sendJson(response, 404, { error: 'Organization not found for this host.' });
+        }
+        if (!organizationId) {
+            return sendJson(response, 404, { error: 'Organization not found for this host.' });
         }
 
-        const bearer = req.headers.authorization?.match(/^Bearer\s+(\S+)$/i)?.[1];
-        const token = bearer || getCookieToken(req.headers.cookie);
-        payload.organizationId = organization.uuid;
+        const bearer = request.headers.authorization?.match(/^Bearer\s+(\S+)$/i)?.[1];
+        const token = bearer || getCookieToken(request.headers.cookie);
+        payload.organizationId = organizationId;
         payload.host = host;
-        payload.clientId ??= req.headers['x-cocreate-client-id'];
+        payload.clientId ??= request.headers['x-cocreate-client-id'];
         delete payload.token;
         delete payload.authenticated;
         delete payload.apiKey;
@@ -787,24 +780,24 @@ async function handleTransport(server, req, res) {
         delete payload.authenticated;
         delete payload.apiKey;
 
-        const apiKeyHeader = req.headers['x-api-key'];
+        const apiKeyHeader = request.headers['x-api-key'];
         if (bearer && apiKeyHeader && bearer !== apiKeyHeader && !userId) {
-            return sendJson(res, 401, { error: 'Conflicting API keys were provided.' });
+            return sendJson(response, 401, { error: 'Conflicting API keys were provided.' });
         }
         const apiKey = apiKeyHeader || exchangedApiKey || (userId || authenticated ? undefined : bearer);
         if (apiKey !== undefined && (typeof apiKey !== 'string' || !apiKey.trim())) {
-            return sendJson(res, 401, { error: 'A valid API key is required.' });
+            return sendJson(response, 401, { error: 'A valid API key is required.' });
         }
 
         if (payload.execute === 'connect') {
             if (!authenticated) {
-                return sendJson(res, 401, {
+                return sendJson(response, 401, {
                     execute: 'connect', uuid: payload.uuid, success: false,
                     error: 'Authentication failed.'
                 });
             }
-            res.setHeader('Cache-Control', 'no-store');
-            return sendJson(res, 200, {
+            response.setHeader('Cache-Control', 'no-store');
+            return sendJson(response, 200, {
                 execute: 'connect', uuid: payload.uuid, success: true,
                 ...(userId !== undefined ? { userId } : {}),
                 ...(exchangedApiKey ? { apiKey: exchangedApiKey } : {})
@@ -822,64 +815,64 @@ async function handleTransport(server, req, res) {
         delete authorizationPayload.apiKey;
         if (authorized !== true)
             throw Object.assign(new Error('Operation is not authorized.'), { code: 'AUTHORIZATION_DENIED' });
-        const request = authorizationPayload;
-        request.uuid = payload.uuid;
+        const operationRequest = authorizationPayload;
+        operationRequest.uuid = payload.uuid;
 
-        if (res.destroyed || res.writableEnded || req.signal?.aborted) return;
-        if (server.responseListeners.has(request.uuid)) {
-            return sendJson(res, 409, { error: 'A request with this UUID is already being handled.' });
+        if (response.destroyed || response.writableEnded || operationRequest.signal?.aborted) return;
+        if (server.responseListeners.has(operationRequest.uuid)) {
+            return sendJson(response, 409, { error: 'A request with this UUID is already being handled.' });
         }
 
         let complete;
-        const response = new Promise(resolve => { complete = resolve; });
+        const responsePromise = new Promise(resolve => { complete = resolve; });
         const unregister = () => {
-            if (server.responseListeners.get(request.uuid) === respond) server.responseListeners.delete(request.uuid);
+            if (server.responseListeners.get(operationRequest.uuid) === respond) server.responseListeners.delete(operationRequest.uuid);
             complete();
         };
         const respond = result => {
             try {
                 const failed = result?.success === false || hasErrors(result?.error);
-                const response = exchangedApiKey && result && typeof result === 'object'
+                const responsePayload = exchangedApiKey && result && typeof result === 'object'
                     ? { ...result, apiKey: exchangedApiKey }
                     : result;
-                sendJson(res, failed ? 400 : 200, response);
+                sendJson(response, failed ? 400 : 200, responsePayload);
             } finally {
                 unregister();
             }
         };
-        server.responseListeners.set(request.uuid, respond);
-        res.once('close', unregister);
+        server.responseListeners.set(operationRequest.uuid, respond);
+        response.once('close', unregister);
         const dispatch = async () => {
             try {
-                const { emitted, result } = await dispatchPayload(server, request);
-                if (!emitted && server.responseListeners.get(request.uuid) === respond) {
+                const { emitted, result } = await dispatchPayload(server, operationRequest);
+                if (!emitted && server.responseListeners.get(operationRequest.uuid) === respond) {
                     const envelope = result && typeof result === 'object'
-                        ? { ...request, ...result, uuid: request.uuid }
-                        : { ...request, ...(result === undefined ? {} : { result }) };
+                        ? { ...operationRequest, ...result, uuid: operationRequest.uuid }
+                        : { ...operationRequest, ...(result === undefined ? {} : { result }) };
                     await server.send(envelope);
                 }
             } catch (error) {
-                if (server.responseListeners.get(request.uuid) === respond) {
-                    await server.send({ ...request, success: false, error: error.message });
+                if (server.responseListeners.get(operationRequest.uuid) === respond) {
+                    await server.send({ ...operationRequest, success: false, error: error.message });
                 }
             }
         };
         try {
-            await Promise.race([response, dispatch().then(() => response)]);
+            await Promise.race([responsePromise, dispatch().then(() => responsePromise)]);
         } finally {
             unregister();
-            res.off?.('close', unregister);
+            response.off?.('close', unregister);
         }
     } catch (error) {
-        if (res.writableEnded || res.destroyed || req.signal?.aborted) return;
+        if (response.writableEnded || response.destroyed || request.signal?.aborted) return;
         if (error.code === 'AUTHORIZATION_DENIED') {
-            return sendJson(res, 403, { error: error.message });
+            return sendJson(response, 403, { error: error.message });
         }
         if (error.code === 'HTTP_HANDLER_NOT_FOUND') {
-            return sendJson(res, 404, { error: error.message });
+            return sendJson(response, 404, { error: error.message });
         }
         console.error('[@cocreate/http] HTTP transport request failed:', error);
-        return sendJson(res, 500, { error: 'Unable to process the transport request.' });
+        return sendJson(response, 500, { error: 'Unable to process the transport request.' });
     }
 }
 
@@ -920,14 +913,14 @@ function hasErrors(error) {
     return Array.isArray(error) ? error.length > 0 : Boolean(error);
 }
 
-function sendJson(res, status, body, headers = {}) {
-    if (res.writableEnded || res.destroyed) return;
-    res.writeHead(status, {
+function sendJson(response, status, body, headers = {}) {
+    if (response.writableEnded || response.destroyed) return;
+    response.writeHead(status, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
         ...headers
     });
-    res.end(JSON.stringify(body));
+    response.end(JSON.stringify(body));
 }
 
 export default { init };

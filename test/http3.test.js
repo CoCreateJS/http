@@ -11,12 +11,14 @@ test('adapts native HTTP/3 request and response streams to the existing file han
     const responseChunks = [];
     const server = {
         files: {
-            async send(request, response, context) {
+            async send(request, response, requestUrl) {
                 assert.equal(request.url, '/asset?size=small');
                 assert.equal(request.method, 'POST');
                 assert.equal(request.headers.host, 'example.test');
-                assert.equal(context.pathname, '/asset');
-                assert.equal(context.rawBody.toString(), 'request body');
+                assert.ok(requestUrl instanceof URL);
+                assert.equal(requestUrl.pathname, '/asset');
+                assert.equal(requestUrl.searchParams.get('size'), 'small');
+                assert.equal(request.rawBody.toString(), 'request body');
                 response.setHeader('Content-Type', 'text/plain');
                 response.writeHead(202);
                 response.write('streamed ');
@@ -53,6 +55,7 @@ test('HTTP/3 requires explicit enablement and an available native QUIC runtime',
     let certificateLookups = 0;
     let listenerCreations = 0;
     const server = {
+        on() {}, off() {}, isWorker: true, isPrimary: true,
         organizationId: 'org-1',
         host: 'example.test',
         shutdownHandlers: new Set(),
@@ -88,6 +91,7 @@ test('loads CoCreate TLS identities into native SNI contexts in memory', async (
         '*.example.test': { organizationId: 'org-2', certificateHost: 'cert.example.test' }
     } };
     const server = {
+        on() {}, off() {}, isWorker: true, isPrimary: true,
         organizationId: 'org-1',
         shutdownHandlers: new Set(),
         config: { get: key => key === 'ports' ? { http: 8080, https: 8443 }
@@ -143,6 +147,7 @@ test('creates a secure HTTP/2 listener with HTTP/1 compatibility', { timeout: 10
         'uncovered.test': { certificateHost: '*.example.test' }
     } };
     const server = {
+        on() {}, off() {}, isWorker: true, isPrimary: true,
         config: { get: name => name === 'ports' ? { http: 8080, https: 0 } : name === 'http3' ? http3 : undefined },
         tls: {
             createHttpsOptions: () => ({ cert, key }),
@@ -279,10 +284,10 @@ test('sends informational headers and suppresses HEAD, 204, 205 and 304 bodies',
     for (const [method, status, length] of [
         ['HEAD', 200, '12'], ['GET', 204, undefined], ['GET', 205, '0'], ['GET', 304, '12']
     ]) {
-        const server = { files: { send(_req, res) {
-            res.writeEarlyHints({ link: '</asset>; rel=preload', 'content-length': '12' });
-            res.writeHead(status, { 'content-length': '12', connection: 'x-hop', 'x-hop': 'drop', upgrade: 'h3' });
-            res.end('ignored body');
+        const server = { files: { send(_req, response) {
+            response.writeEarlyHints({ link: '</asset>; rel=preload', 'content-length': '12' });
+            response.writeHead(status, { 'content-length': '12', connection: 'x-hop', 'x-hop': 'drop', upgrade: 'h3' });
+            response.end('ignored body');
         } } };
         const stream = mockStream();
         await handleHttp3Request(server, stream, { ...requestHeaders, ':method': method });
@@ -297,7 +302,7 @@ test('sends informational headers and suppresses HEAD, 204, 205 and 304 bodies',
 });
 
 test('serializes async QUIC writes without duplicate chunks and cancels pending writes', { timeout: 2000 }, async () => {
-    const server = { files: { send(_req, res) { res.write('first'); res.end('second'); } } };
+    const server = { files: { send(_req, response) { response.write('first'); response.end('second'); } } };
     const stream = mockStream();
     const first = Promise.withResolvers();
     const calls = [];
@@ -329,7 +334,7 @@ test('connection termination releases a pending HTTP transport response listener
     const dispatched = Promise.withResolvers();
     const server = {
         responseListeners: new Map(),
-        db: { async getOrganization() { return { uuid: 'org' }; } },
+        db: { async getOrganizationId() { return 'org'; } },
         authorize: { async request() { return true; } },
         emit() { dispatched.resolve(); return true; }
     };
@@ -359,6 +364,7 @@ test('native HTTP/3 adapter streams concurrent requests on one connection', { ti
         'api.example.test': { certificateHost: 'example.test' }
     } };
     const server = {
+        on() {}, off() {}, isWorker: true, isPrimary: true,
         config: { get: name => name === 'ports' ? { http: 8080, https: 0 } : name === 'http3' ? config : undefined },
         tls: {
             createHttpsOptions: () => ({ cert, key }),
@@ -366,13 +372,14 @@ test('native HTTP/3 adapter streams concurrent requests on one connection', { ti
                 return { valid: true, ...(host === 'localhost' ? { cert, key } : wildcard), domain: host };
             }
         },
-        files: { async send(req, res, { rawBody }) {
-            if (req.method === 'HEAD') return res.writeHead(200, { 'Content-Length': '4' }).end('body');
-            if (req.method === 'GET') return res.end('native HTTP/3');
+        files: { async send(request, response) {
+            if (request.method === 'HEAD') return response.writeHead(200, { 'Content-Length': '4' }).end('body');
+            if (request.method === 'GET') return response.end('native HTTP/3');
+            const rawBody = request.rawBody;
             for (let offset = 0; offset < rawBody.length; offset += 16384) {
-                if (!res.write(rawBody.subarray(offset, offset + 16384))) await once(res, 'drain');
+                if (!response.write(rawBody.subarray(offset, offset + 16384))) await once(response, 'drain');
             }
-            res.end();
+            response.end();
         } }
     };
     server.quic = await initQuic(server);
@@ -473,6 +480,7 @@ test('native HTTP/3 adapter streams concurrent requests on one connection', { ti
 test('a stalled QUIC certificate lookup leaves TCP HTTPS available', { timeout: 2000 }, async t => {
     const { cert, key } = await createSelfSignedCert('localhost');
     const server = {
+        on() {}, off() {}, isWorker: true, isPrimary: true,
         config: { get: name => name === 'ports' ? { http: 8080, https: 0 } : name === 'http3'
             ? { enabled: true, host: 'localhost', startTimeoutMs: 15 } : undefined },
         tls: {
@@ -480,7 +488,7 @@ test('a stalled QUIC certificate lookup leaves TCP HTTPS available', { timeout: 
             checkCertificate() { return new Promise(() => {}); }
         },
         quic: { available: true, createServer() { assert.fail('QUIC started without a certificate'); } },
-        files: { send(_req, res) { res.end('fallback'); } }
+        files: { send(_req, response) { response.end('fallback'); } }
     };
     const https = (await httpModule.init(server))[0];
     https.listen(0, '127.0.0.1');

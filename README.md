@@ -14,7 +14,7 @@ server.http[443].listen(443);
 `server.http.createServer(port, secure)` creates and registers another native
 server without listening. `secure` selects HTTP/2 with HTTP/1.1 compatibility;
 plaintext HTTP redirects to the configured HTTPS port. Secure listeners enable
-HTTP/1.1 WebSocket upgrades alongside HTTP/2 requests. ACME challenges, file requests,
+HTTP/1.1 WebSocket upgrades alongside HTTP/2 requests. File requests,
 webhooks and direct CoCreate API transport retain their existing handling.
 Ports come from `server.config.get('ports')`, defaulting to HTTP 80 and HTTPS
 443.
