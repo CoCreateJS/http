@@ -365,7 +365,17 @@ test('native HTTP/3 adapter streams concurrent requests on one connection', { ti
     } };
     const server = {
         on() {}, off() {}, isWorker: true, isPrimary: true,
-        config: { get: name => name === 'ports' ? { http: 8080, https: 0 } : name === 'http3' ? config : undefined },
+        id: 'http3-test-server', state: { isProxy: false },
+        config: {
+            get: name => name === 'ports' ? { http: 8080, https: 0 }
+                : name === 'http3' ? config : name === 'quic' ? { enabled: true } : undefined,
+            query: async () => ({})
+        },
+        db: {
+            async getOrganizationId() { return null; },
+            async execute() { return { object: [{ serverId: 'http3-test-server' }] }; }
+        },
+        evaluate: async ({ executeAST }) => executeAST,
         tls: {
             createHttpsOptions: () => ({ cert, key }),
             async checkCertificate(host) {
