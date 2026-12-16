@@ -768,7 +768,7 @@ async function handleTransport(server, request, response, requestUrl) {
         payload.clientId ??= request.headers['x-cocreate-client-id'];
         delete payload.token;
         delete payload.authenticated;
-        delete payload.apiKey;
+        const payloadApiKey = payload.apiKey;
         if (token && server.authenticate?.execute) {
             try {
                 await server.authenticate.execute(payload, token);
@@ -778,13 +778,9 @@ async function handleTransport(server, request, response, requestUrl) {
         const authenticated = payload.authenticated === true;
         const exchangedApiKey = authenticated ? payload.apiKey : undefined;
         delete payload.authenticated;
-        delete payload.apiKey;
 
-        const apiKeyHeader = request.headers['x-api-key'];
-        if (bearer && apiKeyHeader && bearer !== apiKeyHeader && !userId) {
-            return sendJson(response, 401, { error: 'Conflicting API keys were provided.' });
-        }
-        const apiKey = apiKeyHeader || exchangedApiKey || (userId || authenticated ? undefined : bearer);
+        const apiKey = payloadApiKey ?? exchangedApiKey ??
+            (userId || authenticated ? undefined : bearer);
         if (apiKey !== undefined && (typeof apiKey !== 'string' || !apiKey.trim())) {
             return sendJson(response, 401, { error: 'A valid API key is required.' });
         }
@@ -804,10 +800,11 @@ async function handleTransport(server, request, response, requestUrl) {
             });
         }
 
-        const authorizationPayload = { ...payload };
+        const authorizationPayload = {
+            ...payload,
+            ...(apiKey !== undefined ? { apiKey } : {})
+        };
         delete authorizationPayload.authorize;
-        delete authorizationPayload.apiKey;
-        if (apiKey) authorizationPayload.apiKey = apiKey;
         if (userId) authorizationPayload.userId = userId;
         else delete authorizationPayload.userId;
 
